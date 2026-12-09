@@ -1,0 +1,154 @@
+"""Unit tests for config, DPAPI protection, TeraBoxClient, and MountManager."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+from unittest.mock import MagicMock
+
+import pytest
+
+from oxaplay_mount.config import AppSettings, ConfigManager, DriveProfile
+from oxaplay_mount.mount_manager import MountManager
+from oxaplay_mount.terabox_client import (
+    TeraBoxAuthError,
+    TeraBoxClient,
+    TeraBoxItem,
+    _extract_js_token,
+)
+
+
+def test_config_roundtrip_and_dpapi_encryption(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cm = ConfigManager(config_path=cfg_path)
+    profile = DriveProfile(
+        id="tb01",
+        name="Personal TeraBox",
+        provider="terabox",
+        drive_letter="T",
+        terabox_auth_mode="browser",
+        terabox_cookie="ndus=super_secret_cookie_value",
+        terabox_js_token="ABC123TOKEN",
+        auto_mount=True,
+    )
+    cm.upsert_drive(profile)
+    cm.settings.vfs_cache_max_size = "25G"
+    cm.save()
+
+    raw_text = cfg_path.read_text(encoding="utf-8")
+    assert "super_secret_cookie_value" not in raw_text
+    assert "dpapi:" in raw_text
+
+    reloaded = ConfigManager(config_path=cfg_path)
+    assert reloaded.settings.vfs_cache_max_size == "25G"
+    loaded_drive = reloaded.get_drive("tb01")
+    assert loaded_drive is not None
+    assert loaded_drive.terabox_cookie == "ndus=super_secret_cookie_value"
+    assert loaded_drive.terabox_js_token == "ABC123TOKEN"
+    assert loaded_drive.is_authenticated() is True
+
+
+def test_extract_js_token_variants() -> None:
+    html1 = '<script>eval(decodeURIComponent("fn%28%22XYZ987ABC%22%29"))</script>'
+    html2 = '<script>window.jsToken="TOKEN_VALUE_42";</script>'
+    assert _extract_js_token(html1) == "XYZ987ABC"
+    assert _extract_js_token(html2) == "TOKEN_VALUE_42"
+
+
+def test_terabox_client_web_list_quota_and_auth_refresh() -> None:
+    client = TeraBoxClient(auth_mode="browser", cookie="ndus=abc")
+
+    mock_session = MagicMock()
+    main_resp = MagicMock(status_code=200, text='fn%28%22FRESH_JS_TOKEN%22%29')
+    quota_resp = MagicMock()
+    quota_resp.json.return_value = {"errno": 0, "total": 1099511627776, "used": 2147483648}
+    list_resp = MagicMock()
+    list_resp.json.return_value = {
+        "errno": 0,
+        "list": [
+            {
+                "fs_id": 101,
+                "path": "/Movies",
+                "server_filename": "Movies",
+                "isdir": 1,
+                "size": 0,
+                "server_mtime": 1700000000,
+                "server_ctime": 1700000000,
+            },
+            {
+                "fs_id": 102,
+                "path": "/sample.mp4",
+                "server_filename": "sample.mp4",
+                "isdir": 0,
+                "size": 102400,
+                "server_mtime": 1700000100,
+                "server_ctime": 1700000100,
+                "md5": "deadbeef",
+            },
+        ],
+    }
+
+    mock_session.get.side_effect = [main_resp, quota_resp, list_resp]
+    client.session = mock_session
+
+    quota = client.get_quota()
+    assert quota.total == 1099511627776
+    assert quota.used == 2147483648
+    assert client.js_token == "FRESH_JS_TOKEN"
+
+    items = client.list_dir("/")
+    assert len(items) == 2
+    assert items[0].is_dir is True
+    assert items[1].name == "sample.mp4"
+    assert items[1].size == 102400
+
+
+def test_terabox_client_raises_auth_error_when_verification_required() -> None:
+    client = TeraBoxClient(auth_mode="browser", cookie="ndus=expired")
+    mock_session = MagicMock()
+    mock_session.get.return_value = MagicMock(status_code=200, text="<html>captcha required</html>")
+    client.session = mock_session
+
+    with pytest.raises(TeraBoxAuthError):
+        client.get_quota()
+
+
+def test_terabox_official_oauth_list_and_upload() -> None:
+    client = TeraBoxClient(
+        auth_mode="official_oauth",
+        access_token="tok_123",
+        api_domain="https://d.terabox.com",
+        upload_domain="https://c-jp.terabox.com",
+    )
+    mock_session = MagicMock()
+    pre_resp = MagicMock()
+    pre_resp.json.return_value = {"errno": 0, "uploadid": "up_999"}
+    chunk_resp = MagicMock()
+    chunk_resp.json.return_value = {"md5": "098f6bcd4621d373cade4e832627b4f6"}
+    create_resp = MagicMock()
+    create_resp.json.return_value = {"errno": 0, "fs_id": 555}
+
+    mock_session.request.side_effect = [pre_resp, create_resp]
+    mock_session.post.return_value = chunk_resp
+    client.session = mock_session
+
+    client.upload_stream("/hello.txt", io.BytesIO(b"test"), total_size=4)
+    assert mock_session.request.call_count == 2
+    assert mock_session.post.call_count == 1
+
+
+def test_mount_manager_builds_expected_rclone_command(tmp_path: Path) -> None:
+    cm = ConfigManager(config_path=tmp_path / "config.json")
+    mm = MountManager(cm)
+    profile = DriveProfile(name="OxaDrive", provider="gdrive", drive_letter="g", rclone_remote="gdrive_1")
+    settings = AppSettings(vfs_cache_mode="full", vfs_cache_max_size="10G", network_mode=True)
+
+    cmd = mm.build_mount_command(r"C:\bin\rclone.exe", "gdrive_1:", profile, settings)
+    assert cmd[0] == r"C:\bin\rclone.exe"
+    assert "mount" in cmd
+    assert "gdrive_1:" in cmd
+    assert "G:" in cmd
+    assert "--vfs-cache-mode" in cmd
+    assert "--network-mode" in cmd
+    assert "--no-console" in cmd
