@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+import webbrowser
 from pathlib import Path
 from tkinter import messagebox
 from typing import Callable
@@ -16,6 +17,12 @@ import pystray
 
 from oxaplay_mount import APP_NAME, APP_VERSION
 from oxaplay_mount.config import ConfigManager, DriveProfile
+from oxaplay_mount.default_browser import (
+    BrowserInfo,
+    detect_default_browser,
+    find_installed_browsers,
+    run_default_browser_login,
+)
 from oxaplay_mount.dependencies import (
     DependencyStatus,
     check_dependencies,
@@ -28,7 +35,11 @@ from oxaplay_mount.mount_manager import (
     get_free_drive_letters,
     set_windows_startup,
 )
-from oxaplay_mount.terabox_client import TeraBoxClient
+from oxaplay_mount.terabox_client import (
+    TERABOX_MIRRORS,
+    TeraBoxClient,
+    probe_terabox_mirrors,
+)
 from oxaplay_mount.terabox_login import (
     launch_terabox_login_subprocess,
     run_official_oauth_browser_flow,
@@ -184,10 +195,14 @@ class TeraBoxModal(ctk.CTkToplevel):
             auto_mount=True,
         )
         self.title("Connect TeraBox — OxaPlay Mount")
-        self.geometry("540x560")
+        self.geometry("560x630")
         self.resizable(False, False)
         self.transient(parent)
         self.grab_set()
+
+        self._default_browser = detect_default_browser()
+        self._installed_browsers = find_installed_browsers()
+        self._browser_map: dict[str, BrowserInfo | None] = {}
 
         container = ctk.CTkFrame(self, fg_color="transparent")
         container.pack(fill="both", expand=True, padx=22, pady=18)
@@ -199,7 +214,7 @@ class TeraBoxModal(ctk.CTkToplevel):
         ).pack(anchor="w")
         ctk.CTkLabel(
             container,
-            text="Sign in through the embedded browser, Official OAuth, or session cookie.",
+            text="Sign in with your Default Browser, Official OAuth, or session cookie.",
             text_color="#94A3B8",
             font=ctk.CTkFont(size=12),
         ).pack(anchor="w", pady=(2, 12))
@@ -223,43 +238,87 @@ class TeraBoxModal(ctk.CTkToplevel):
         self.letter_var = ctk.StringVar(value=self.profile.drive_letter)
         ctk.CTkOptionMenu(letter_col, values=letters, variable=self.letter_var).pack(fill="x", pady=(4, 0))
 
-        ctk.CTkLabel(container, text="TeraBox Domain").pack(anchor="w", pady=(4, 0))
-        self.domain_var = ctk.StringVar(value=self.profile.terabox_domain or "https://www.terabox.com")
-        ctk.CTkOptionMenu(
-            container,
-            values=[
-                "https://www.terabox.com",
-                "https://www.1024tera.com",
-                "https://www.teraboxapp.com",
-            ],
-            variable=self.domain_var,
-        ).pack(fill="x", pady=(4, 10))
+        domain_hdr = ctk.CTkFrame(container, fg_color="transparent")
+        domain_hdr.pack(fill="x", pady=(4, 0))
+        ctk.CTkLabel(domain_hdr, text="TeraBox Domain (use 1024tera.com if terabox.com times out)").pack(side="left")
+        self.mirror_hint = ctk.CTkLabel(domain_hdr, text="Checking mirrors...", text_color="#60A5FA", font=ctk.CTkFont(size=11))
+        self.mirror_hint.pack(side="right")
 
-        self.tabs = ctk.CTkTabview(container, height=250)
+        domain_row = ctk.CTkFrame(container, fg_color="transparent")
+        domain_row.pack(fill="x", pady=(4, 10))
+        self.domain_var = ctk.StringVar(value=self.profile.terabox_domain or TERABOX_MIRRORS[0])
+        ctk.CTkOptionMenu(
+            domain_row,
+            values=list(TERABOX_MIRRORS),
+            variable=self.domain_var,
+        ).pack(side="left", fill="x", expand=True, padx=(0, 8))
+        ctk.CTkButton(
+            domain_row,
+            text="Test Mirrors",
+            width=105,
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self._check_mirrors_async,
+        ).pack(side="right")
+
+        self.tabs = ctk.CTkTabview(container, height=285)
         self.tabs.pack(fill="both", expand=True, pady=(0, 10))
         tab_browser = self.tabs.add("Browser Login")
         tab_oauth = self.tabs.add("Official OAuth")
         tab_cookie = self.tabs.add("Manual Cookie")
 
-        # Tab 1: Browser Login
+        # Tab 1: Default Browser Login
+        default_label = (
+            f"Default Browser ({self._default_browser.name})"
+            if self._default_browser
+            else "System Default Browser"
+        )
+        browser_choices: list[str] = [default_label]
+        self._browser_map[default_label] = self._default_browser
+        for br in self._installed_browsers:
+            if br.name not in browser_choices and (not self._default_browser or br.exe_path != self._default_browser.exe_path):
+                browser_choices.append(br.name)
+                self._browser_map[br.name] = br
+        browser_choices.append("Built-in Edge WebView2")
+        self._browser_map["Built-in Edge WebView2"] = None
+
         ctk.CTkLabel(
             tab_browser,
             text=(
-                "Opens a real Microsoft Edge WebView2 window for TeraBox.\n"
-                "Sign in with Google, Email, Phone, or QR code — your session\n"
-                "cookie & jsToken are captured and encrypted locally via DPAPI."
+                "Opens your Default Browser so you can sign in to TeraBox normally\n"
+                "(with your browser's DNS/network settings). Cookies are captured\n"
+                "automatically on completion and encrypted locally via DPAPI."
             ),
             justify="left",
             text_color="#CBD5E1",
-        ).pack(anchor="w", padx=8, pady=(10, 14))
+        ).pack(anchor="w", padx=8, pady=(8, 8))
+
+        ctk.CTkLabel(tab_browser, text="Browser for Sign-In", font=ctk.CTkFont(size=12), text_color="#94A3B8").pack(
+            anchor="w", padx=8
+        )
+        self.browser_choice_var = ctk.StringVar(value=default_label)
+        ctk.CTkOptionMenu(tab_browser, values=browser_choices, variable=self.browser_choice_var).pack(
+            fill="x", padx=8, pady=(4, 10)
+        )
 
         self.browser_login_btn = ctk.CTkButton(
             tab_browser,
-            text="Open TeraBox Login Window",
+            text="Sign in with Default Browser",
             height=38,
             command=self._start_browser_login,
         )
-        self.browser_login_btn.pack(fill="x", padx=8, pady=(0, 8))
+        self.browser_login_btn.pack(fill="x", padx=8, pady=(0, 6))
+
+        ctk.CTkButton(
+            tab_browser,
+            text="Open in Existing Default Browser Tab",
+            height=32,
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self._open_in_existing_browser,
+        ).pack(fill="x", padx=8, pady=(0, 4))
+
+        self._check_mirrors_async()
 
         # Tab 2: Official OAuth
         ctk.CTkLabel(
@@ -327,30 +386,96 @@ class TeraBoxModal(ctk.CTkToplevel):
         self.profile.drive_letter = self.letter_var.get().strip().upper()
         self.profile.terabox_domain = self.domain_var.get().strip()
 
-    def _start_browser_login(self) -> None:
-        self._apply_common_fields()
-        self.browser_login_btn.configure(state="disabled", text="Login Window Open...")
-        self.status_label.configure(text="Sign in inside the opened TeraBox window...", text_color="#60A5FA")
+    def _check_mirrors_async(self) -> None:
+        self.mirror_hint.configure(text="Checking mirrors...", text_color="#60A5FA")
 
         def worker() -> None:
-            res = launch_terabox_login_subprocess(domain=self.profile.terabox_domain)
+            results = probe_terabox_mirrors(timeout=4.0)
+            self.after(0, lambda: self._apply_mirror_results(results))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _apply_mirror_results(self, results: dict[str, int | None]) -> None:
+        if not self.winfo_exists():
+            return
+        reachable = [(m, ms) for m, ms in results.items() if ms is not None]
+        current = self.domain_var.get().strip()
+        if reachable:
+            best_mirror, best_ms = min(reachable, key=lambda x: x[1] or 99999)
+            if results.get(current) is None:
+                self.domain_var.set(best_mirror)
+                self.mirror_hint.configure(
+                    text=f"Switched to {best_mirror.replace('https://www.', '')} ({best_ms}ms)",
+                    text_color="#34D399",
+                )
+            else:
+                self.mirror_hint.configure(
+                    text=f"Reachable ({results[current]}ms)",
+                    text_color="#34D399",
+                )
+        else:
+            self.mirror_hint.configure(
+                text="All mirrors timed out in direct probe (try Default Browser / VPN)",
+                text_color="#F59E0B",
+            )
+
+    def _open_in_existing_browser(self) -> None:
+        self._apply_common_fields()
+        url = f"{self.profile.terabox_domain.rstrip('/')}/main"
+        webbrowser.open(url)
+        self.status_label.configure(
+            text=f"Opened {url} in your default browser. If needed, paste 'ndus' in Manual Cookie tab.",
+            text_color="#60A5FA",
+        )
+
+    def _start_browser_login(self) -> None:
+        self._apply_common_fields()
+        choice = self.browser_choice_var.get()
+        selected_browser = self._browser_map.get(choice)
+
+        self.browser_login_btn.configure(state="disabled", text="Login Window Open...")
+        if choice == "Built-in Edge WebView2":
+            self.status_label.configure(text="Sign in inside the opened WebView2 window...", text_color="#60A5FA")
+
+            def worker() -> None:
+                res = launch_terabox_login_subprocess(domain=self.profile.terabox_domain)
+                self.app.after(0, lambda: self._handle_browser_result(res))
+
+            threading.Thread(target=worker, daemon=True).start()
+            return
+
+        bname = selected_browser.name if selected_browser else "Default Browser"
+        self.status_label.configure(
+            text=f"Sign in inside {bname} — OxaPlay Mount will capture your session automatically...",
+            text_color="#60A5FA",
+        )
+
+        def worker() -> None:
+            res = run_default_browser_login(
+                domain=self.profile.terabox_domain,
+                browser=selected_browser,
+                progress_cb=self.app.log,
+            )
             self.app.after(0, lambda: self._handle_browser_result(res))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _handle_browser_result(self, res: dict) -> None:
-        self.browser_login_btn.configure(state="normal", text="Open TeraBox Login Window")
+        self.browser_login_btn.configure(state="normal", text="Sign in with Default Browser")
         if not res.get("ok"):
             self.status_label.configure(text=res.get("error", "Login cancelled."), text_color="#F87171")
+            if res.get("opened_external"):
+                self.tabs.set("Manual Cookie")
             return
         self.profile.terabox_auth_mode = "browser"
         self.profile.terabox_cookie = res.get("cookie", "")
         self.profile.terabox_js_token = res.get("js_token", "")
         used = _format_bytes(int(res.get("used", 0)))
         total = _format_bytes(int(res.get("total", 0)))
+        via = res.get("browser_name") or "Browser"
         self.profile.terabox_user_label = f"Connected ({used} / {total})"
         self.app.config_manager.upsert_drive(self.profile)
-        self.app.log(f"TeraBox '{self.profile.name}' signed in via Browser ({used} / {total}).")
+        self.app.log(f"TeraBox '{self.profile.name}' signed in via {via} ({used} / {total}).")
         self.app.refresh_drives()
         self.destroy()
 

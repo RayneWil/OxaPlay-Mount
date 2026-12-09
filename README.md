@@ -10,7 +10,7 @@ Download **`OxaPlay Mount.exe`** from the [Latest Release](https://github.com/Ra
 
 - **Google Drive (Official OAuth 2.0):** One-click Google sign-in via Rclone's official OAuth flow with automatic token refresh.
 - **TeraBox Dual-Mode Login + Built-in WebDAV Bridge:**
-  - **Browser Sign-In Window:** Sign in directly inside the embedded Edge WebView2 window (supports Google, Email, Phone, or QR login) with automatic session verification and `jsToken` sync.
+  - **Default Browser Sign-In:** Automatically detects and launches your default Chromium browser (Chrome, Brave, Vivaldi, Opera, etc.) to sign into TeraBox with automatic cookie capture (`ndus` + `jsToken`), plus automatic mirror reachability probing (`1024tera.com` / `terabox.com` / `teraboxapp.com`) and Edge WebView2 fallback.
   - **Official TeraBox Open Platform OAuth 2.0:** Supports `client_id` / `client_secret` / `private_secret` (Authorization Code & Device Code flows) if you have TeraBox Open Platform credentials.
   - **Manual Cookie / External WebDAV:** Paste `ndus` cookie or connect any WebDAV endpoint.
 - **Real Windows Drive Letters via Rclone + WinFsp:** Full Windows Explorer integration, VFS disk caching (`full` / `writes` / `minimal`), HTTP Range seeking for smooth video playback, and system tray support.

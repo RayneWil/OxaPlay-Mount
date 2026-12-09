@@ -131,7 +131,7 @@ class DriveProfile:
 
     # TeraBox settings ("browser" | "official_oauth")
     terabox_auth_mode: str = "browser"
-    terabox_domain: str = "https://www.terabox.com"
+    terabox_domain: str = "https://www.1024tera.com"
     terabox_cookie: str = ""
     terabox_js_token: str = ""
     terabox_user_label: str = ""

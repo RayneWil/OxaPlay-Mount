@@ -25,6 +25,34 @@ DEFAULT_USER_AGENT = (
 TERABOX_OFFICIAL_OAUTH_BASE = "https://www.terabox.com/oauth"
 TERABOX_APP_ID = "250528"
 
+TERABOX_MIRRORS = [
+    "https://www.1024tera.com",
+    "https://www.terabox.com",
+    "https://www.teraboxapp.com",
+    "https://www.4funbox.com",
+]
+
+
+def probe_terabox_mirrors(timeout: float = 4.0) -> dict[str, int | None]:
+    """Check which TeraBox mirror domains respond quickly on the current network."""
+    results: dict[str, int | None] = {}
+    for mirror in TERABOX_MIRRORS:
+        start = time.monotonic()
+        try:
+            resp = requests.head(
+                f"{mirror}/main",
+                headers={"User-Agent": DEFAULT_USER_AGENT},
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            if resp.status_code < 500:
+                results[mirror] = int((time.monotonic() - start) * 1000)
+            else:
+                results[mirror] = None
+        except requests.RequestException:
+            results[mirror] = None
+    return results
+
 
 class TeraBoxError(RuntimeError):
     """Base error raised by TeraBoxClient."""
