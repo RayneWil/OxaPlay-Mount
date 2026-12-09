@@ -2,5 +2,5 @@
 
 APP_NAME = "OxaPlay Mount"
 APP_SLUG = "OxaPlayMount"
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 APP_REPO = "RayneWil/OxaPlay-Mount"

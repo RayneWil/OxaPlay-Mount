@@ -879,12 +879,12 @@ class OxaPlayMountApp(ctk.CTk):
         row1.pack(fill="x", pady=5)
         ctk.CTkLabel(row1, text="VFS Cache Mode", width=180, anchor="w").pack(side="left")
         self.cache_mode_var = ctk.StringVar(value=s.vfs_cache_mode)
-        ctk.CTkOptionMenu(row1, values=["writes", "minimal", "full", "off"], variable=self.cache_mode_var).pack(
+        ctk.CTkOptionMenu(row1, values=["minimal", "writes", "full", "off"], variable=self.cache_mode_var).pack(
             side="left"
         )
         ctk.CTkLabel(
             row1,
-            text="writes = 0 SSD read cache (best for movies)",
+            text="minimal = direct cloud streaming (0 SSD copy)",
             text_color="#94A3B8",
             font=ctk.CTkFont(size=11),
         ).pack(side="left", padx=10)
@@ -1058,7 +1058,7 @@ class OxaPlayMountApp(ctk.CTk):
         s.auto_mount_on_start = self.auto_mount_var.get()
         s.start_minimized = self.start_min_var.get()
         s.launch_on_windows_startup = self.win_startup_var.get()
-        s.settings_schema = 3
+        s.settings_schema = 4
         self.config_manager.save()
         try:
             set_windows_startup(s.launch_on_windows_startup)

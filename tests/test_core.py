@@ -169,7 +169,7 @@ def test_mount_manager_builds_expected_rclone_command(tmp_path: Path) -> None:
     cm = ConfigManager(config_path=tmp_path / "config.json")
     mm = MountManager(cm)
     profile = DriveProfile(name="OxaDrive", provider="gdrive", drive_letter="g", rclone_remote="gdrive_1")
-    settings = AppSettings(vfs_cache_mode="writes", vfs_cache_max_size="2G", vfs_cache_max_age="10s", network_mode=True)
+    settings = AppSettings(vfs_cache_mode="minimal", vfs_cache_max_size="2G", vfs_cache_max_age="10s", network_mode=True)
 
     cmd = mm.build_mount_command(r"C:\bin\rclone.exe", "gdrive_1:", profile, settings)
     assert cmd[0] == r"C:\bin\rclone.exe"
@@ -178,7 +178,7 @@ def test_mount_manager_builds_expected_rclone_command(tmp_path: Path) -> None:
     assert "G:" in cmd
     assert "--cache-dir" in cmd
     assert "--vfs-cache-mode" in cmd
-    assert "writes" in cmd
+    assert "minimal" in cmd
     assert "--vfs-cache-max-age" in cmd
     assert "10s" in cmd
     assert "--transfers" in cmd
@@ -194,11 +194,11 @@ def test_config_migrates_v1_heavy_cache_defaults(tmp_path: Path) -> None:
         encoding="utf-8",
     )
     cm = ConfigManager(config_path=cfg_path)
-    assert cm.settings.vfs_cache_mode == "writes"
+    assert cm.settings.vfs_cache_mode == "minimal"
     assert cm.settings.vfs_cache_max_size == "2G"
     assert cm.settings.vfs_cache_max_age == "10s"
     assert cm.settings.auto_clear_cache_on_unmount is True
-    assert cm.settings.settings_schema == 3
+    assert cm.settings.settings_schema == 4
 
 
 def test_mount_manager_clear_cache_frees_disk_space_and_preserves_dirty_uploads(
@@ -235,8 +235,11 @@ def test_mount_manager_clear_cache_frees_disk_space_and_preserves_dirty_uploads(
 
 def test_terabox_web_upload_resolves_domain_matching_upload_host() -> None:
     client = TeraBoxClient(auth_mode="browser", domain="https://dm.1024terabox.com", cookie="ndus=abc", js_token="JT")
+    client.bdstoken = "BDS1"
     mock_session = MagicMock()
-    mock_session.head.return_value = MagicMock(status_code=403)
+    loc_resp = MagicMock()
+    loc_resp.json.return_value = {"host": "kul-cdata.1024terabox.com"}
+    mock_session.get.return_value = loc_resp
     pre_resp = MagicMock()
     pre_resp.json.return_value = {"errno": 0, "uploadid": "up_web_1"}
     chunk_resp = MagicMock()
@@ -248,9 +251,9 @@ def test_terabox_web_upload_resolves_domain_matching_upload_host() -> None:
     client.session = mock_session
 
     client.upload_stream("/Movies/test.bin", io.BytesIO(b"test"), total_size=4)
-    assert client.upload_domain == "https://c-jp.1024terabox.com"
+    assert client.upload_domain == "https://kul-cdata.1024terabox.com"
     superfile_call_url = mock_session.post.call_args_list[1].args[0]
-    assert superfile_call_url.startswith("https://c-jp.1024terabox.com/")
+    assert superfile_call_url.startswith("https://kul-cdata.1024terabox.com/")
 
 
 def test_terabox_parallel_chunked_upload_with_progress() -> None:

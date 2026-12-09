@@ -160,6 +160,7 @@ class TeraBoxClient:
             {
                 "User-Agent": DEFAULT_USER_AGENT,
                 "Accept": "application/json, text/plain, */*",
+                "Origin": self.domain,
                 "Referer": f"{self.domain}/main",
             }
         )
@@ -200,6 +201,7 @@ class TeraBoxClient:
             parsed = urllib.parse.urlparse(final_url)
             if parsed.scheme and parsed.netloc:
                 self.domain = f"{parsed.scheme}://{parsed.netloc}"
+                self.session.headers["Origin"] = self.domain
                 self.session.headers["Referer"] = f"{self.domain}/main"
             if "/login" in parsed.path.lower():
                 raise TeraBoxAuthError("TeraBox login is not completed yet.")
@@ -294,7 +296,7 @@ class TeraBoxClient:
             raise TeraBoxError(f"Invalid JSON from TeraBox {path}: HTTP {resp.status_code}") from exc
 
         errno = data.get("errno", 0)
-        if errno in (-6, -9, 2, 105, 111) and retry_auth:
+        if errno in (-6, -9, 2, 105, 111, 4000023) and retry_auth:
             self.refresh_web_tokens()
             return self._web_get(path, params=params, retry_auth=False)
         if errno in (-6, -9, 105):
@@ -315,7 +317,7 @@ class TeraBoxClient:
         """Perform an authenticated POST request against TeraBox web API."""
         if not self.cookie_str:
             raise TeraBoxAuthError("TeraBox browser session cookie is not configured.")
-        if not self.js_token:
+        if not self.js_token or not self.bdstoken:
             self.refresh_web_tokens()
 
         query = {
@@ -337,7 +339,7 @@ class TeraBoxClient:
             raise TeraBoxError(f"Invalid JSON from TeraBox POST {path}: HTTP {resp.status_code}") from exc
 
         errno = payload.get("errno", 0)
-        if errno in (-6, -9, 2, 105, 111) and retry_auth:
+        if errno in (-6, -9, 2, 105, 111, 4000023) and retry_auth:
             self.refresh_web_tokens()
             return self._web_post(path, params=params, data=data, retry_auth=False)
         if errno in (-6, -9, 105):
@@ -593,13 +595,36 @@ class TeraBoxClient:
         self.invalidate_cache(dst)
 
     def _resolve_web_upload_host(self) -> str:
-        """Resolve a reachable TeraBox upload server matching the active domain."""
+        """Resolve the regional TeraBox upload server via locateupload, with mirror fallback."""
         if self.upload_domain:
             return self.upload_domain
+        try:
+            resp = self.session.get(
+                f"{self.domain}/rest/2.0/pcs/file",
+                params={
+                    "method": "locateupload",
+                    "app_id": TERABOX_APP_ID,
+                    "web": "1",
+                    "clienttype": "0",
+                },
+                timeout=8,
+            )
+            data = resp.json()
+            host_name = str(data.get("host") or "").strip()
+            if not host_name and isinstance(data.get("server"), list) and data["server"]:
+                host_name = str(data["server"][0]).strip()
+            if host_name:
+                resolved = host_name if host_name.startswith("http") else f"https://{host_name}"
+                self.upload_domain = resolved.rstrip("/")
+                return self.upload_domain
+        except Exception:
+            pass
+
         host = (urllib.parse.urlparse(self.domain).hostname or "").lower()
         parts = host.split(".")
         root = ".".join(parts[-2:]) if len(parts) >= 2 else "1024terabox.com"
         candidates = [
+            f"https://kul-cdata.{root}",
             f"https://c-jp.{root}",
             "https://c-jp.1024terabox.com",
             "https://c-jp.1024tera.com",
@@ -847,6 +872,7 @@ class TeraBoxClient:
                     f"{upload_host}/rest/2.0/pcs/superfile2",
                     {
                         "method": "upload",
+                        "type": "tmpfile",
                         "app_id": TERABOX_APP_ID,
                         "channel": "dubox",
                         "clienttype": "0",
@@ -862,6 +888,7 @@ class TeraBoxClient:
                         f"{upload_host}/rest/2.0/pcs/superfile2",
                         params={
                             "method": "upload",
+                            "type": "tmpfile",
                             "app_id": TERABOX_APP_ID,
                             "channel": "dubox",
                             "clienttype": "0",
@@ -890,4 +917,117 @@ class TeraBoxClient:
                 },
             )
 
+        self.invalidate_cache(norm)
+
+    def begin_streaming_upload(self, remote_path: str, total_size: int) -> dict[str, Any]:
+        """Initialize a zero-disk streaming upload session when Content-Length is known."""
+        norm = _normalize_remote_path(remote_path)
+        chunk_size = 4 * 1024 * 1024
+        num_chunks = max(1, (max(0, total_size) + chunk_size - 1) // chunk_size)
+        placeholder = hashlib.md5(b"oxaplay-stream").hexdigest()
+        placeholder_json = json.dumps([placeholder] * num_chunks)
+
+        if self.auth_mode == "official_oauth":
+            self.ensure_official_domains()
+            pre = self._xpan_request(
+                "POST",
+                "/rest/2.0/xpan/file",
+                params={"method": "precreate"},
+                data={
+                    "path": norm,
+                    "size": str(total_size),
+                    "isdir": "0",
+                    "autoinit": "1",
+                    "rtype": "3",
+                    "block_list": placeholder_json,
+                },
+            )
+            upload_host = self.upload_domain
+        else:
+            pre = self._web_post(
+                "/api/precreate",
+                data={
+                    "path": norm,
+                    "size": str(total_size),
+                    "isdir": "0",
+                    "autoinit": "1",
+                    "rtype": "3",
+                    "block_list": placeholder_json,
+                },
+            )
+            upload_host = self._resolve_web_upload_host()
+
+        uploadid = pre.get("uploadid")
+        if not uploadid:
+            raise TeraBoxError(f"TeraBox precreate did not return uploadid: {pre}")
+        return {
+            "path": norm,
+            "size": total_size,
+            "uploadid": uploadid,
+            "upload_host": upload_host,
+        }
+
+    def upload_streaming_chunk(self, state: dict[str, Any], partseq: int, chunk: bytes) -> str:
+        """Upload one streaming chunk and return its MD5."""
+        norm = state["path"]
+        uploadid = state["uploadid"]
+        upload_host = state["upload_host"]
+        url = f"{upload_host}/rest/2.0/pcs/superfile2"
+        if self.auth_mode == "official_oauth":
+            params = {
+                "method": "upload",
+                "access_token": self.access_token,
+                "type": "tmpfile",
+                "path": norm,
+                "uploadid": uploadid,
+                "partseq": str(partseq),
+            }
+        else:
+            params = {
+                "method": "upload",
+                "type": "tmpfile",
+                "app_id": TERABOX_APP_ID,
+                "channel": "dubox",
+                "clienttype": "0",
+                "web": "1",
+                "path": norm,
+                "uploadid": uploadid,
+                "partseq": str(partseq),
+            }
+        self._upload_single_chunk(url, params, posixpath.basename(norm), chunk)
+        return hashlib.md5(chunk).hexdigest()
+
+    def finish_streaming_upload(self, state: dict[str, Any], block_md5s: list[str]) -> None:
+        """Finalize a zero-disk streaming upload session on TeraBox."""
+        norm = state["path"]
+        total_size = state["size"]
+        uploadid = state["uploadid"]
+        block_json = json.dumps(block_md5s)
+        if self.auth_mode == "official_oauth":
+            self._xpan_request(
+                "POST",
+                "/rest/2.0/xpan/file",
+                params={"method": "create"},
+                data={
+                    "path": norm,
+                    "size": str(total_size),
+                    "isdir": "0",
+                    "rtype": "3",
+                    "uploadid": uploadid,
+                    "block_list": block_json,
+                },
+            )
+        else:
+            self._web_post(
+                "/api/create",
+                params={"isdir": "0", "rtype": "3"},
+                data={
+                    "path": norm,
+                    "size": str(total_size),
+                    "isdir": "0",
+                    "rtype": "3",
+                    "uploadid": uploadid,
+                    "block_list": block_json,
+                },
+            )
         self.invalidate_cache(norm)

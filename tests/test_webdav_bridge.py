@@ -99,6 +99,17 @@ class FakeTeraBoxClient:
     def upload_stream(self, remote_path: str, stream: io.BufferedReader, total_size: int | None = None) -> None:
         self.files["/" + remote_path.strip("/")] = stream.read()
 
+    def begin_streaming_upload(self, remote_path: str, total_size: int) -> dict:
+        return {"path": "/" + remote_path.strip("/"), "parts": {}}
+
+    def upload_streaming_chunk(self, state: dict, partseq: int, chunk: bytes) -> str:
+        state["parts"][partseq] = chunk
+        return "md5"
+
+    def finish_streaming_upload(self, state: dict, block_md5s: list[str]) -> None:
+        ordered = b"".join(state["parts"][i] for i in sorted(state["parts"].keys()))
+        self.files[state["path"]] = ordered
+
     def delete_path(self, remote_path: str) -> None:
         norm = "/" + remote_path.strip("/")
         self.files.pop(norm, None)

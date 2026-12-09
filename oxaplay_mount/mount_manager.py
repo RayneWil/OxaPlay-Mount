@@ -260,7 +260,7 @@ class MountManager:
             "--vfs-cache-poll-interval",
             "5s",
             "--vfs-write-back",
-            "1s",
+            "0s",
             "--transfers",
             "4",
             "--checkers",

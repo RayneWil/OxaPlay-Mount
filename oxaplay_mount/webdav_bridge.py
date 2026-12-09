@@ -9,6 +9,7 @@ import socket
 import tempfile
 import threading
 import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Any
 
 from cheroot import wsgi
@@ -109,8 +110,64 @@ class _SeekableTeraBoxStream(io.RawIOBase):
         super().close()
 
 
+class _DirectStreamingUploadWriter:
+    """Streams WebDAV PUT bytes directly to TeraBox in parallel 4 MiB chunks with zero temp disk file."""
+
+    CHUNK_SIZE = 4 * 1024 * 1024
+
+    def __init__(self, client: TeraBoxClient, path: str, total_size: int) -> None:
+        self.client = client
+        self.path = path
+        self.total_size = total_size
+        self._state = client.begin_streaming_upload(path, total_size)
+        self._buf = bytearray()
+        self._partseq = 0
+        self._pool = ThreadPoolExecutor(max_workers=4)
+        self._sema = threading.Semaphore(4)
+        self._futures: list[Future[str]] = []
+
+    def _submit_chunk(self, chunk: bytes) -> None:
+        partseq = self._partseq
+        self._partseq += 1
+        self._sema.acquire()
+
+        def task() -> str:
+            try:
+                return self.client.upload_streaming_chunk(self._state, partseq, chunk)
+            finally:
+                self._sema.release()
+
+        self._futures.append(self._pool.submit(task))
+
+    def write(self, data: bytes) -> int:
+        if not data:
+            return 0
+        self._buf.extend(data)
+        while len(self._buf) >= self.CHUNK_SIZE:
+            chunk = bytes(self._buf[: self.CHUNK_SIZE])
+            del self._buf[: self.CHUNK_SIZE]
+            self._submit_chunk(chunk)
+        return len(data)
+
+    def close(self) -> None:
+        return
+
+    def finalize(self, with_errors: bool) -> None:
+        try:
+            if not with_errors:
+                if self._buf or self._partseq == 0:
+                    tail = bytes(self._buf)
+                    self._buf.clear()
+                    self._submit_chunk(tail)
+                block_md5s = [fut.result() for fut in self._futures]
+                self.client.finish_streaming_upload(self._state, block_md5s)
+        finally:
+            self._buf.clear()
+            self._pool.shutdown(wait=True)
+
+
 class _UploadBufferWrapper:
-    """Wraps a SpooledTemporaryFile so WsgiDAV closing it doesn't discard data before end_write."""
+    """Fallback upload buffer when Content-Length is unavailable."""
 
     def __init__(self) -> None:
         self.file = tempfile.SpooledTemporaryFile(max_size=8 * 1024 * 1024)
@@ -119,7 +176,6 @@ class _UploadBufferWrapper:
         return self.file.write(data)
 
     def close(self) -> None:
-        # Intentionally keep SpooledTemporaryFile open until end_write() uploads and closes it.
         return
 
     def finalize_and_close(self) -> None:
@@ -139,7 +195,7 @@ class TeraBoxFileResource(DAVNonCollection):
         super().__init__(path, environ)
         self.client = client
         self.item = item
-        self._upload_wrapper: _UploadBufferWrapper | None = None
+        self._upload_wrapper: _UploadBufferWrapper | _DirectStreamingUploadWriter | None = None
 
     def get_content_length(self) -> int:
         return self.item.size if self.item else 0
@@ -170,12 +226,29 @@ class TeraBoxFileResource(DAVNonCollection):
             raise DAVError(HTTP_NOT_FOUND)
         return _SeekableTeraBoxStream(self.client, self.item)
 
-    def begin_write(self, *, content_type: str | None = None) -> _UploadBufferWrapper:
+    def begin_write(self, *, content_type: str | None = None) -> _UploadBufferWrapper | _DirectStreamingUploadWriter:
+        raw_len = self.environ.get("CONTENT_LENGTH")
+        if raw_len not in (None, "") and hasattr(self.client, "begin_streaming_upload"):
+            try:
+                total_size = int(raw_len)
+                if total_size >= 0:
+                    self._upload_wrapper = _DirectStreamingUploadWriter(self.client, self.path, total_size)
+                    return self._upload_wrapper
+            except (TypeError, ValueError):
+                pass
         self._upload_wrapper = _UploadBufferWrapper()
         return self._upload_wrapper
 
     def end_write(self, *, with_errors: bool) -> None:
         if self._upload_wrapper is None:
+            return
+        if isinstance(self._upload_wrapper, _DirectStreamingUploadWriter):
+            try:
+                self._upload_wrapper.finalize(with_errors)
+                if not with_errors:
+                    self.item = self.client.get_item(self.path)
+            finally:
+                self._upload_wrapper = None
             return
         try:
             if not with_errors:
