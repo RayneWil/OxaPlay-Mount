@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "OxaPlay Mount Connector",
+  "version": "1.0.3",
+  "description": "Shares your active TeraBox login session from Chrome directly with OxaPlay Mount on localhost.",
+  "permissions": [
+    "cookies",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://127.0.0.1/*",
+    "*://*.terabox.com/*",
+    "*://*.1024terabox.com/*",
+    "*://*.1024tera.com/*",
+    "*://*.teraboxapp.com/*",
+    "*://*.4funbox.com/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "OxaPlay Mount Connector",
+    "default_popup": "popup.html"
+  }
+}

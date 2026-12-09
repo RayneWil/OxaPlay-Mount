@@ -28,6 +28,8 @@ def build(dist_dir: Path | None = None) -> Path:
         "OxaPlay Mount",
         "--icon",
         str(ico_path),
+        "--add-data",
+        f"{root / 'chrome_extension'};chrome_extension",
         "--collect-all",
         "customtkinter",
         "--collect-all",

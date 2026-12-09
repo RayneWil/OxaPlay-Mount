@@ -16,6 +16,10 @@ import customtkinter as ctk
 import pystray
 
 from oxaplay_mount import APP_NAME, APP_VERSION
+from oxaplay_mount.chrome_extension_bridge import (
+    ensure_extension_folder,
+    run_open_chrome_extension_login,
+)
 from oxaplay_mount.config import ConfigManager, DriveProfile
 from oxaplay_mount.default_browser import (
     BrowserInfo,
@@ -267,56 +271,59 @@ class TeraBoxModal(ctk.CTkToplevel):
         tab_oauth = self.tabs.add("Official OAuth")
         tab_cookie = self.tabs.add("Manual Cookie")
 
-        # Tab 1: Default Browser Login
-        default_label = (
-            f"Default Browser ({self._default_browser.name})"
-            if self._default_browser
-            else "System Default Browser"
-        )
-        browser_choices: list[str] = [default_label]
-        self._browser_map[default_label] = self._default_browser
+        # Tab 1: Open Chrome Auto-Detect (Extension) + Separate Window Fallback
+        ext_choice = "Open Chrome Tab (Auto-Detect via Extension)"
+        browser_choices: list[str] = [ext_choice]
+        self._browser_map[ext_choice] = None
+        if self._default_browser:
+            lbl = f"{self._default_browser.name} (New Isolated Window)"
+            browser_choices.append(lbl)
+            self._browser_map[lbl] = self._default_browser
         for br in self._installed_browsers:
-            if br.name not in browser_choices and (not self._default_browser or br.exe_path != self._default_browser.exe_path):
-                browser_choices.append(br.name)
-                self._browser_map[br.name] = br
+            lbl = f"{br.name} (New Isolated Window)"
+            if lbl not in browser_choices:
+                browser_choices.append(lbl)
+                self._browser_map[lbl] = br
         browser_choices.append("Built-in Edge WebView2")
         self._browser_map["Built-in Edge WebView2"] = None
+
+        self._login_cancel = threading.Event()
 
         ctk.CTkLabel(
             tab_browser,
             text=(
-                "Opens your Default Browser so you can sign in to TeraBox normally\n"
-                "(with your browser's DNS/network settings). Cookies are captured\n"
-                "automatically on completion and encrypted locally via DPAPI."
+                "Uses a single tab in your ALREADY-OPEN Chrome to auto-detect your\n"
+                "existing TeraBox login (requires 1-time OxaPlay Chrome Connector).\n"
+                "Or pick '(New Isolated Window)' if you don't want the extension."
             ),
             justify="left",
             text_color="#CBD5E1",
-        ).pack(anchor="w", padx=8, pady=(8, 8))
+        ).pack(anchor="w", padx=8, pady=(6, 6))
 
-        ctk.CTkLabel(tab_browser, text="Browser for Sign-In", font=ctk.CTkFont(size=12), text_color="#94A3B8").pack(
+        ctk.CTkLabel(tab_browser, text="Sign-In Method", font=ctk.CTkFont(size=12), text_color="#94A3B8").pack(
             anchor="w", padx=8
         )
-        self.browser_choice_var = ctk.StringVar(value=default_label)
+        self.browser_choice_var = ctk.StringVar(value=ext_choice)
         ctk.CTkOptionMenu(tab_browser, values=browser_choices, variable=self.browser_choice_var).pack(
-            fill="x", padx=8, pady=(4, 10)
+            fill="x", padx=8, pady=(4, 8)
         )
 
         self.browser_login_btn = ctk.CTkButton(
             tab_browser,
-            text="Sign in with Default Browser",
-            height=40,
+            text="Auto-Detect from Open Chrome / Sign In",
+            height=38,
             command=self._start_browser_login,
         )
-        self.browser_login_btn.pack(fill="x", padx=8, pady=(4, 8))
+        self.browser_login_btn.pack(fill="x", padx=8, pady=(2, 6))
 
-        ctk.CTkLabel(
+        ctk.CTkButton(
             tab_browser,
-            text="Already logged in inside your main browser? Use the 'Manual Cookie' tab to paste 'ndus'.",
-            text_color="#94A3B8",
-            font=ctk.CTkFont(size=11),
-            wraplength=470,
-            justify="left",
-        ).pack(anchor="w", padx=8, pady=(2, 4))
+            text="1-Time Setup: Open Chrome Extension Folder & Copy Path",
+            height=30,
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self._open_extension_setup,
+        ).pack(fill="x", padx=8, pady=(0, 4))
 
         self._check_mirrors_async()
 
@@ -451,12 +458,56 @@ class TeraBoxModal(ctk.CTkToplevel):
             text_color="#60A5FA",
         )
 
+    def destroy(self) -> None:
+        if hasattr(self, "_login_cancel"):
+            self._login_cancel.set()
+        super().destroy()
+
+    def _open_extension_setup(self) -> None:
+        ext_dir = ensure_extension_folder()
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(str(ext_dir))
+            self.update()
+        except Exception:
+            pass
+        if sys.platform == "win32":
+            try:
+                os.startfile(str(ext_dir))
+            except Exception:
+                pass
+        self.status_label.configure(
+            text=(
+                f"Copied path: {ext_dir} — In Chrome open chrome://extensions -> "
+                "Developer mode ON -> Load unpacked -> select this folder."
+            ),
+            text_color="#60A5FA",
+        )
+
     def _start_browser_login(self) -> None:
         self._apply_common_fields()
+        self._login_cancel.clear()
         choice = self.browser_choice_var.get()
         selected_browser = self._browser_map.get(choice)
 
-        self.browser_login_btn.configure(state="disabled", text="Login Window Open...")
+        self.browser_login_btn.configure(state="disabled", text="Waiting for Chrome...")
+        if choice == "Open Chrome Tab (Auto-Detect via Extension)":
+            self.status_label.configure(
+                text="Opened a tab in your open Chrome — auto-detecting TeraBox login...",
+                text_color="#60A5FA",
+            )
+
+            def worker() -> None:
+                res = run_open_chrome_extension_login(
+                    domain=self.profile.terabox_domain,
+                    progress_cb=self.app.log,
+                    cancel_event=self._login_cancel,
+                )
+                self.app.after(0, lambda: self._handle_browser_result(res))
+
+            threading.Thread(target=worker, daemon=True).start()
+            return
+
         if choice == "Built-in Edge WebView2":
             self.status_label.configure(text="Sign in inside the opened WebView2 window...", text_color="#60A5FA")
 
@@ -478,13 +529,16 @@ class TeraBoxModal(ctk.CTkToplevel):
                 domain=self.profile.terabox_domain,
                 browser=selected_browser,
                 progress_cb=self.app.log,
+                cancel_event=self._login_cancel,
             )
             self.app.after(0, lambda: self._handle_browser_result(res))
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _handle_browser_result(self, res: dict) -> None:
-        self.browser_login_btn.configure(state="normal", text="Sign in with Default Browser")
+        if not self.winfo_exists():
+            return
+        self.browser_login_btn.configure(state="normal", text="Auto-Detect from Open Chrome / Sign In")
         if not res.get("ok"):
             self.status_label.configure(text=res.get("error", "Login cancelled."), text_color="#F87171")
             if res.get("opened_external"):
