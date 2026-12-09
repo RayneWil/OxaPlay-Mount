@@ -9,7 +9,7 @@ from typing import Iterator
 import pytest
 import requests
 
-from oxaplay_mount.terabox_client import TeraBoxItem
+from oxaplay_mount.terabox_client import TeraBoxItem, TeraBoxQuota
 from oxaplay_mount.webdav_bridge import LocalWebDAVBridge
 
 
@@ -22,6 +22,9 @@ class FakeTeraBoxClient:
             "/readme.txt": b"Hello OxaPlay Mount!",
             "/Videos/clip.bin": b"0123456789ABCDEF",
         }
+
+    def get_quota(self, use_cache: bool = False) -> TeraBoxQuota:
+        return TeraBoxQuota(total=1099511627776, used=107374182400, free=992137445376)
 
     def list_dir(self, remote_path: str, use_cache: bool = True) -> list[TeraBoxItem]:
         prefix = remote_path.rstrip("/")
@@ -131,11 +134,22 @@ def test_webdav_propfind_get_range_put_mkcol_move_delete(
     unauth = requests.request("PROPFIND", f"{url}/", headers={"Depth": "1"})
     assert unauth.status_code == 401
 
-    # PROPFIND root
+    # PROPFIND root includes real quota properties (TB instead of fake PB)
     prop = requests.request("PROPFIND", f"{url}/", auth=auth, headers={"Depth": "1"})
     assert prop.status_code == 207
     assert "readme.txt" in prop.text
     assert "Videos" in prop.text
+
+    quota_prop = requests.request(
+        "PROPFIND",
+        f"{url}/",
+        auth=auth,
+        headers={"Depth": "0"},
+        data='<?xml version="1.0"?><D:propfind xmlns:D="DAV:"><D:prop><D:quota-available-bytes/><D:quota-used-bytes/></D:prop></D:propfind>',
+    )
+    assert quota_prop.status_code == 207
+    assert "992137445376" in quota_prop.text
+    assert "107374182400" in quota_prop.text
 
     # GET full file
     get_full = requests.get(f"{url}/readme.txt", auth=auth)

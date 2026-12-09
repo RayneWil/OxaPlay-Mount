@@ -5,6 +5,7 @@ from __future__ import annotations
 import configparser
 import os
 import secrets
+import shutil
 import string
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from pathlib import Path
 from typing import Callable
 
 from oxaplay_mount import APP_SLUG
-from oxaplay_mount.config import AppSettings, ConfigManager, DriveProfile
+from oxaplay_mount.config import AppSettings, ConfigManager, DriveProfile, get_local_data_dir
 from oxaplay_mount.dependencies import find_rclone_exe
 from oxaplay_mount.terabox_client import TeraBoxClient
 from oxaplay_mount.webdav_bridge import LocalWebDAVBridge
@@ -236,6 +237,8 @@ class MountManager:
         letter = profile.drive_letter.strip().rstrip(":").upper()
         mount_point = f"{letter}:"
         volname = profile.name.strip() or f"OxaPlay {profile.provider.upper()}"
+        cache_dir = get_local_data_dir() / "vfs_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
         cmd = [
             rclone_path,
             "--config",
@@ -245,10 +248,16 @@ class MountManager:
             mount_point,
             "--volname",
             volname,
+            "--cache-dir",
+            str(cache_dir),
             "--vfs-cache-mode",
             settings.vfs_cache_mode,
             "--vfs-cache-max-size",
             settings.vfs_cache_max_size,
+            "--vfs-cache-max-age",
+            settings.vfs_cache_max_age,
+            "--vfs-cache-poll-interval",
+            "15s",
             "--vfs-read-chunk-size",
             settings.vfs_read_chunk_size,
             "--dir-cache-time",
@@ -257,9 +266,62 @@ class MountManager:
             "32M",
             "--no-console",
         ]
+        if settings.vfs_cache_mode == "full":
+            cmd.extend(["--vfs-read-ahead", "64M"])
         if settings.network_mode:
             cmd.append("--network-mode")
         return cmd
+
+    def get_cache_dirs(self) -> list[Path]:
+        """Return isolated OxaPlay VFS cache dir plus legacy rclone VFS dirs if present."""
+        dirs = [get_local_data_dir() / "vfs_cache"]
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            legacy = Path(local_app) / "rclone"
+            for sub in ("vfs", "vfsMeta"):
+                p = legacy / sub
+                if p.exists():
+                    dirs.append(p)
+        return dirs
+
+    def get_cache_usage_bytes(self) -> int:
+        """Return total bytes currently used by VFS disk cache."""
+        total = 0
+        for folder in self.get_cache_dirs():
+            if not folder.exists():
+                continue
+            for root, _dirs, files in os.walk(folder):
+                for name in files:
+                    try:
+                        total += (Path(root) / name).stat().st_size
+                    except OSError:
+                        pass
+        return total
+
+    def clear_cache(self) -> int:
+        """Delete cached VFS files from disk and return bytes freed."""
+        freed = 0
+        for folder in self.get_cache_dirs():
+            if not folder.exists():
+                continue
+            for root, dirs, files in os.walk(folder, topdown=False):
+                for name in files:
+                    fpath = Path(root) / name
+                    try:
+                        sz = fpath.stat().st_size
+                        fpath.unlink()
+                        freed += sz
+                    except OSError:
+                        pass
+                for dname in dirs:
+                    dpath = Path(root) / dname
+                    try:
+                        dpath.rmdir()
+                    except OSError:
+                        pass
+        if freed > 0:
+            self._log(f"Cleared {freed / (1024 * 1024):.1f} MB from VFS disk cache.")
+        return freed
 
     def mount_drive(self, drive_id: str) -> None:
         """Mount the requested drive profile to its configured Windows drive letter."""
@@ -343,6 +405,8 @@ class MountManager:
             except Exception:
                 pass
         self._cleanup_state(state)
+        if self.config.settings.auto_clear_cache_on_unmount and not self._mounts:
+            self.clear_cache()
         self._status_cb()
 
     def unmount_all(self) -> None:
@@ -351,3 +415,5 @@ class MountManager:
             ids = list(self._mounts.keys())
         for drive_id in ids:
             self.unmount_drive(drive_id)
+        if self.config.settings.auto_clear_cache_on_unmount:
+            self.clear_cache()

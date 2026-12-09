@@ -152,6 +152,7 @@ class TeraBoxClient:
         self._lock = threading.RLock()
         self._dir_cache: dict[str, tuple[float, list[TeraBoxItem]]] = {}
         self._dlink_cache: dict[int, tuple[float, str]] = {}
+        self._quota_cache: tuple[float, TeraBoxQuota] | None = None
 
         self.session = requests.Session()
         self.session.headers.update(
@@ -177,8 +178,9 @@ class TeraBoxClient:
                 self.session.cookies.set(name.strip(), val.strip())
 
     def invalidate_cache(self, path: str | None = None) -> None:
-        """Clear cached directory listings."""
+        """Clear cached directory listings and quota."""
         with self._lock:
+            self._quota_cache = None
             if path is None:
                 self._dir_cache.clear()
                 return
@@ -370,8 +372,13 @@ class TeraBoxClient:
             raise TeraBoxError(f"TeraBox xpan API error on {path}: {payload}")
         return payload
 
-    def get_quota(self) -> TeraBoxQuota:
+    def get_quota(self, use_cache: bool = False) -> TeraBoxQuota:
         """Return total, used, and free quota bytes."""
+        now = time.monotonic()
+        if use_cache:
+            with self._lock:
+                if self._quota_cache and (now - self._quota_cache[0]) < 30.0:
+                    return self._quota_cache[1]
         if self.auth_mode == "official_oauth":
             data = self._xpan_request("GET", "/api/quota", {"checkfree": "1", "checkexpire": "1"})
         else:
@@ -379,7 +386,10 @@ class TeraBoxClient:
         total = int(data.get("total", 0))
         used = int(data.get("used", 0))
         free = max(0, total - used)
-        return TeraBoxQuota(total=total, used=used, free=free)
+        quota = TeraBoxQuota(total=total, used=used, free=free)
+        with self._lock:
+            self._quota_cache = (time.monotonic(), quota)
+        return quota
 
     def list_dir(self, remote_path: str, use_cache: bool = True) -> list[TeraBoxItem]:
         """List files and folders inside remote_path."""

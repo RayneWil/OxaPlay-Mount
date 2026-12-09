@@ -226,6 +226,22 @@ class TeraBoxFolderResource(DAVCollection):
     def get_last_modified(self) -> float:
         return self.item.mtime if self.item else time.time()
 
+    def get_used_bytes(self) -> int | None:
+        if self.path != "/":
+            return None
+        try:
+            return int(self.client.get_quota(use_cache=True).used)
+        except Exception:
+            return None
+
+    def get_available_bytes(self) -> int | None:
+        if self.path != "/":
+            return None
+        try:
+            return int(self.client.get_quota(use_cache=True).free)
+        except Exception:
+            return None
+
     def get_member_names(self) -> list[str]:
         return [entry.name for entry in self.client.list_dir(self.path)]
 

@@ -747,6 +747,10 @@ class OxaPlayMountApp(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self._setup_tray()
         self._refresh_dependencies()
+        if self.config_manager.settings.auto_clear_cache_on_unmount:
+            self.mount_manager.clear_cache()
+        self._refresh_cache_usage()
+        self.after(10000, self._schedule_cache_refresh)
         self.refresh_drives()
 
         if start_minimized or self.config_manager.settings.start_minimized:
@@ -859,37 +863,83 @@ class OxaPlayMountApp(ctk.CTk):
 
     def _build_settings_tab(self) -> None:
         s = self.config_manager.settings
-        frame = ctk.CTkFrame(self.settings_tab, fg_color="transparent")
-        frame.pack(fill="both", expand=True, padx=18, pady=14)
+        frame = ctk.CTkScrollableFrame(self.settings_tab, fg_color="transparent")
+        frame.pack(fill="both", expand=True, padx=14, pady=10)
 
         row1 = ctk.CTkFrame(frame, fg_color="transparent")
-        row1.pack(fill="x", pady=6)
+        row1.pack(fill="x", pady=5)
         ctk.CTkLabel(row1, text="VFS Cache Mode", width=180, anchor="w").pack(side="left")
         self.cache_mode_var = ctk.StringVar(value=s.vfs_cache_mode)
-        ctk.CTkOptionMenu(row1, values=["full", "writes", "minimal", "off"], variable=self.cache_mode_var).pack(
+        ctk.CTkOptionMenu(row1, values=["writes", "minimal", "full", "off"], variable=self.cache_mode_var).pack(
+            side="left"
+        )
+        ctk.CTkLabel(
+            row1,
+            text="writes = 0 SSD read cache (best for movies)",
+            text_color="#94A3B8",
+            font=ctk.CTkFont(size=11),
+        ).pack(side="left", padx=10)
+
+        row2 = ctk.CTkFrame(frame, fg_color="transparent")
+        row2.pack(fill="x", pady=5)
+        ctk.CTkLabel(row2, text="Max Disk Cache Size", width=180, anchor="w").pack(side="left")
+        self.cache_size_var = ctk.StringVar(value=s.vfs_cache_max_size)
+        ctk.CTkOptionMenu(row2, values=["512M", "1G", "2G", "5G", "10G"], variable=self.cache_size_var).pack(
             side="left"
         )
 
-        row2 = ctk.CTkFrame(frame, fg_color="transparent")
-        row2.pack(fill="x", pady=6)
-        ctk.CTkLabel(row2, text="Max Disk Cache Size", width=180, anchor="w").pack(side="left")
-        self.cache_size_var = ctk.StringVar(value=s.vfs_cache_max_size)
-        ctk.CTkOptionMenu(row2, values=["2G", "5G", "10G", "25G", "50G"], variable=self.cache_size_var).pack(
+        row_age = ctk.CTkFrame(frame, fg_color="transparent")
+        row_age.pack(fill="x", pady=5)
+        ctk.CTkLabel(row_age, text="Cache Auto-Expire Age", width=180, anchor="w").pack(side="left")
+        self.cache_age_var = ctk.StringVar(value=s.vfs_cache_max_age)
+        ctk.CTkOptionMenu(row_age, values=["1m", "2m", "5m", "15m", "1h"], variable=self.cache_age_var).pack(
             side="left"
         )
 
         row3 = ctk.CTkFrame(frame, fg_color="transparent")
-        row3.pack(fill="x", pady=6)
+        row3.pack(fill="x", pady=5)
         ctk.CTkLabel(row3, text="Read Chunk Size", width=180, anchor="w").pack(side="left")
         self.chunk_size_var = ctk.StringVar(value=s.vfs_read_chunk_size)
         ctk.CTkOptionMenu(row3, values=["16M", "32M", "64M", "128M"], variable=self.chunk_size_var).pack(side="left")
+
+        cache_bar = ctk.CTkFrame(frame, fg_color="#1E293B", corner_radius=10)
+        cache_bar.pack(fill="x", pady=(10, 8))
+        self.cache_usage_label = ctk.CTkLabel(
+            cache_bar,
+            text="SSD Cache Used: Checking...",
+            font=ctk.CTkFont(size=13, weight="bold"),
+        )
+        self.cache_usage_label.pack(side="left", padx=14, pady=10)
+        ctk.CTkButton(
+            cache_bar,
+            text="Clear Cache Now",
+            width=140,
+            fg_color="#DC2626",
+            hover_color="#B91C1C",
+            command=self._clear_cache_clicked,
+        ).pack(side="right", padx=(6, 12), pady=8)
+        ctk.CTkButton(
+            cache_bar,
+            text="Refresh",
+            width=80,
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self._refresh_cache_usage,
+        ).pack(side="right", padx=4, pady=8)
+
+        self.auto_clear_cache_var = ctk.BooleanVar(value=s.auto_clear_cache_on_unmount)
+        ctk.CTkCheckBox(
+            frame,
+            text="Automatically clear SSD cache on Unmount, Startup, and Exit",
+            variable=self.auto_clear_cache_var,
+        ).pack(anchor="w", pady=(6, 6))
 
         self.network_mode_var = ctk.BooleanVar(value=s.network_mode)
         ctk.CTkCheckBox(
             frame,
             text="Mount as Windows Network Drive (--network-mode)",
             variable=self.network_mode_var,
-        ).pack(anchor="w", pady=(12, 6))
+        ).pack(anchor="w", pady=6)
 
         self.auto_mount_var = ctk.BooleanVar(value=s.auto_mount_on_start)
         ctk.CTkCheckBox(
@@ -912,7 +962,7 @@ class OxaPlayMountApp(ctk.CTk):
             variable=self.win_startup_var,
         ).pack(anchor="w", pady=6)
 
-        ctk.CTkButton(frame, text="Save Settings", width=150, command=self._save_settings).pack(anchor="w", pady=16)
+        ctk.CTkButton(frame, text="Save Settings", width=150, command=self._save_settings).pack(anchor="w", pady=14)
 
     def _build_logs_tab(self) -> None:
         top = ctk.CTkFrame(self.logs_tab, fg_color="transparent")
@@ -941,21 +991,62 @@ class OxaPlayMountApp(ctk.CTk):
         self.log_box.delete("1.0", "end")
         self.log_box.configure(state="disabled")
 
+    def _refresh_cache_usage(self) -> None:
+        def worker() -> None:
+            used = self.mount_manager.get_cache_usage_bytes()
+            self.after(0, lambda u=used: self._set_cache_label(u))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _set_cache_label(self, used_bytes: int) -> None:
+        if hasattr(self, "cache_usage_label") and self.cache_usage_label.winfo_exists():
+            self.cache_usage_label.configure(text=f"SSD Cache Used: {_format_bytes(used_bytes)}")
+
+    def _schedule_cache_refresh(self) -> None:
+        if self._quitting:
+            return
+        self._refresh_cache_usage()
+        self.after(10000, self._schedule_cache_refresh)
+
+    def _clear_cache_clicked(self) -> None:
+        def worker() -> None:
+            freed = self.mount_manager.clear_cache()
+            remaining = self.mount_manager.get_cache_usage_bytes()
+            self.after(0, lambda: self._on_cache_cleared(freed, remaining))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_cache_cleared(self, freed: int, remaining: int) -> None:
+        self._set_cache_label(remaining)
+        if freed > 0:
+            messagebox.showinfo("Cache Cleared", f"Freed {_format_bytes(freed)} from C: drive cache.", parent=self)
+        elif remaining > 0:
+            messagebox.showinfo(
+                "Cache Partially In Use",
+                f"Active mounted files could not be deleted while open ({_format_bytes(remaining)} remaining). Unmount drives to clear completely.",
+                parent=self,
+            )
+        else:
+            messagebox.showinfo("Cache Clean", "SSD cache is already 0 B.", parent=self)
+
     def _save_settings(self) -> None:
         s = self.config_manager.settings
         s.vfs_cache_mode = self.cache_mode_var.get()
         s.vfs_cache_max_size = self.cache_size_var.get()
+        s.vfs_cache_max_age = self.cache_age_var.get()
         s.vfs_read_chunk_size = self.chunk_size_var.get()
+        s.auto_clear_cache_on_unmount = self.auto_clear_cache_var.get()
         s.network_mode = self.network_mode_var.get()
         s.auto_mount_on_start = self.auto_mount_var.get()
         s.start_minimized = self.start_min_var.get()
         s.launch_on_windows_startup = self.win_startup_var.get()
+        s.settings_schema = 2
         self.config_manager.save()
         try:
             set_windows_startup(s.launch_on_windows_startup)
         except Exception as exc:
             self.log(f"Could not update Windows startup entry: {exc}")
-        self.log("Settings saved.")
+        self.log("Settings saved. Remount active drives to apply new VFS flags.")
 
     def _refresh_dependencies(self) -> None:
         def worker() -> None:

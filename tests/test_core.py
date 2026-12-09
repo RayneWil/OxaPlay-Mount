@@ -169,13 +169,49 @@ def test_mount_manager_builds_expected_rclone_command(tmp_path: Path) -> None:
     cm = ConfigManager(config_path=tmp_path / "config.json")
     mm = MountManager(cm)
     profile = DriveProfile(name="OxaDrive", provider="gdrive", drive_letter="g", rclone_remote="gdrive_1")
-    settings = AppSettings(vfs_cache_mode="full", vfs_cache_max_size="10G", network_mode=True)
+    settings = AppSettings(vfs_cache_mode="writes", vfs_cache_max_size="2G", vfs_cache_max_age="2m", network_mode=True)
 
     cmd = mm.build_mount_command(r"C:\bin\rclone.exe", "gdrive_1:", profile, settings)
     assert cmd[0] == r"C:\bin\rclone.exe"
     assert "mount" in cmd
     assert "gdrive_1:" in cmd
     assert "G:" in cmd
+    assert "--cache-dir" in cmd
     assert "--vfs-cache-mode" in cmd
+    assert "writes" in cmd
+    assert "--vfs-cache-max-age" in cmd
+    assert "2m" in cmd
     assert "--network-mode" in cmd
     assert "--no-console" in cmd
+
+
+def test_config_migrates_v1_heavy_cache_defaults(tmp_path: Path) -> None:
+    cfg_path = tmp_path / "config.json"
+    cfg_path.write_text(
+        json.dumps({"settings": {"vfs_cache_mode": "full", "vfs_cache_max_size": "10G"}, "drives": []}),
+        encoding="utf-8",
+    )
+    cm = ConfigManager(config_path=cfg_path)
+    assert cm.settings.vfs_cache_mode == "writes"
+    assert cm.settings.vfs_cache_max_size == "2G"
+    assert cm.settings.vfs_cache_max_age == "2m"
+    assert cm.settings.auto_clear_cache_on_unmount is True
+    assert cm.settings.settings_schema == 2
+
+
+def test_mount_manager_clear_cache_frees_disk_space(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cache_root = tmp_path / "localdata"
+    vfs_dir = cache_root / "vfs_cache" / "vfs"
+    vfs_dir.mkdir(parents=True)
+    cached_movie = vfs_dir / "movie.mkv"
+    cached_movie.write_bytes(b"x" * 4096)
+
+    monkeypatch.setattr("oxaplay_mount.mount_manager.get_local_data_dir", lambda: cache_root)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "empty_local"))
+
+    cm = ConfigManager(config_path=tmp_path / "config.json")
+    mm = MountManager(cm)
+    assert mm.get_cache_usage_bytes() == 4096
+    freed = mm.clear_cache()
+    assert freed == 4096
+    assert mm.get_cache_usage_bytes() == 0
