@@ -591,25 +591,85 @@ class TeraBoxClient:
         self.invalidate_cache(src)
         self.invalidate_cache(dst)
 
+    def _resolve_web_upload_host(self) -> str:
+        """Resolve a reachable TeraBox upload server matching the active domain."""
+        if self.upload_domain:
+            return self.upload_domain
+        host = (urllib.parse.urlparse(self.domain).hostname or "").lower()
+        parts = host.split(".")
+        root = ".".join(parts[-2:]) if len(parts) >= 2 else "1024terabox.com"
+        candidates = [
+            f"https://c-jp.{root}",
+            "https://c-jp.1024terabox.com",
+            "https://c-jp.1024tera.com",
+            "https://c-jp.terabox.com",
+        ]
+        seen: list[str] = []
+        for cand in candidates:
+            if cand not in seen:
+                seen.append(cand)
+        for cand in seen:
+            try:
+                resp = self.session.head(cand, timeout=4)
+                if resp.status_code < 500:
+                    self.upload_domain = cand
+                    return cand
+            except requests.RequestException:
+                continue
+        return seen[0]
+
     def upload_stream(self, remote_path: str, stream: BinaryIO, total_size: int | None = None) -> None:
-        """Upload a file stream to TeraBox in 4 MiB chunks."""
+        """Upload a file stream to TeraBox in 4 MiB chunks without buffering whole file in RAM."""
         norm = _normalize_remote_path(remote_path)
         chunk_size = 4 * 1024 * 1024  # 4 MiB required by TeraBox superfile2
-        chunks: list[bytes] = []
-        block_md5s: list[str] = []
 
-        while True:
-            buf = stream.read(chunk_size)
-            if not buf:
-                break
-            chunks.append(buf)
-            block_md5s.append(hashlib.md5(buf).hexdigest())
+        seekable = bool(getattr(stream, "seekable", lambda: False)())
+        if seekable:
+            start_pos = stream.tell()
+            block_md5s: list[str] = []
+            computed_size = 0
+            while True:
+                buf = stream.read(chunk_size)
+                if not buf:
+                    break
+                block_md5s.append(hashlib.md5(buf).hexdigest())
+                computed_size += len(buf)
+            if not block_md5s:
+                block_md5s = [hashlib.md5(b"").hexdigest()]
+            if total_size is not None:
+                computed_size = total_size
+            stream.seek(start_pos)
 
-        if not chunks:
-            chunks = [b""]
-            block_md5s = [hashlib.md5(b"").hexdigest()]
+            def iter_chunks():
+                idx = 0
+                sent_any = False
+                while True:
+                    buf = stream.read(chunk_size)
+                    if not buf:
+                        break
+                    sent_any = True
+                    yield idx, buf
+                    idx += 1
+                if not sent_any:
+                    yield 0, b""
+        else:
+            mem_chunks: list[bytes] = []
+            block_md5s = []
+            while True:
+                buf = stream.read(chunk_size)
+                if not buf:
+                    break
+                mem_chunks.append(buf)
+                block_md5s.append(hashlib.md5(buf).hexdigest())
+            if not mem_chunks:
+                mem_chunks = [b""]
+                block_md5s = [hashlib.md5(b"").hexdigest()]
+            computed_size = sum(len(c) for c in mem_chunks) if total_size is None else total_size
 
-        computed_size = sum(len(c) for c in chunks) if total_size is None else total_size
+            def iter_chunks():
+                for idx, buf in enumerate(mem_chunks):
+                    yield idx, buf
+
         block_json = json.dumps(block_md5s)
 
         if self.auth_mode == "official_oauth":
@@ -628,7 +688,7 @@ class TeraBoxClient:
                 },
             )
             uploadid = pre["uploadid"]
-            for idx, chunk in enumerate(chunks):
+            for idx, chunk in iter_chunks():
                 resp = self.session.post(
                     f"{self.upload_domain}/rest/2.0/pcs/superfile2",
                     params={
@@ -640,7 +700,7 @@ class TeraBoxClient:
                         "partseq": str(idx),
                     },
                     files={"file": (posixpath.basename(norm), io.BytesIO(chunk))},
-                    timeout=120,
+                    timeout=180,
                 )
                 up_data = resp.json()
                 if "md5" not in up_data:
@@ -671,9 +731,11 @@ class TeraBoxClient:
                     "block_list": block_json,
                 },
             )
-            uploadid = pre["uploadid"]
-            upload_host = self.upload_domain or "https://c-jp.terabox.com"
-            for idx, chunk in enumerate(chunks):
+            uploadid = pre.get("uploadid")
+            if not uploadid:
+                raise TeraBoxError(f"TeraBox precreate did not return uploadid: {pre}")
+            upload_host = self._resolve_web_upload_host()
+            for idx, chunk in iter_chunks():
                 resp = self.session.post(
                     f"{upload_host}/rest/2.0/pcs/superfile2",
                     params={
@@ -687,7 +749,7 @@ class TeraBoxClient:
                         "partseq": str(idx),
                     },
                     files={"file": (posixpath.basename(norm), io.BytesIO(chunk))},
-                    timeout=120,
+                    timeout=180,
                 )
                 up_data = resp.json()
                 if "md5" not in up_data:

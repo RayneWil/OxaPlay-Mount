@@ -199,19 +199,53 @@ def test_config_migrates_v1_heavy_cache_defaults(tmp_path: Path) -> None:
     assert cm.settings.settings_schema == 2
 
 
-def test_mount_manager_clear_cache_frees_disk_space(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_mount_manager_clear_cache_frees_disk_space_and_preserves_dirty_uploads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     cache_root = tmp_path / "localdata"
     vfs_dir = cache_root / "vfs_cache" / "vfs"
+    meta_dir = cache_root / "vfs_cache" / "vfsMeta"
     vfs_dir.mkdir(parents=True)
-    cached_movie = vfs_dir / "movie.mkv"
-    cached_movie.write_bytes(b"x" * 4096)
+    meta_dir.mkdir(parents=True)
+
+    clean_movie = vfs_dir / "watched.mkv"
+    clean_movie.write_bytes(b"x" * 4096)
+    (meta_dir / "watched.mkv").write_text(json.dumps({"Dirty": False}), encoding="utf-8")
+
+    pending_movie = vfs_dir / "uploading.mkv"
+    pending_movie.write_bytes(b"y" * 2048)
+    (meta_dir / "uploading.mkv").write_text(json.dumps({"Dirty": True}), encoding="utf-8")
 
     monkeypatch.setattr("oxaplay_mount.mount_manager.get_local_data_dir", lambda: cache_root)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "empty_local"))
 
     cm = ConfigManager(config_path=tmp_path / "config.json")
     mm = MountManager(cm)
-    assert mm.get_cache_usage_bytes() == 4096
+    assert mm.get_pending_uploads() == ["uploading.mkv"]
+    assert mm.get_cache_usage_bytes() > 4096
+
     freed = mm.clear_cache()
     assert freed == 4096
-    assert mm.get_cache_usage_bytes() == 0
+    assert not clean_movie.exists()
+    assert pending_movie.exists()
+    assert (meta_dir / "uploading.mkv").exists()
+
+
+def test_terabox_web_upload_resolves_domain_matching_upload_host() -> None:
+    client = TeraBoxClient(auth_mode="browser", domain="https://dm.1024terabox.com", cookie="ndus=abc", js_token="JT")
+    mock_session = MagicMock()
+    mock_session.head.return_value = MagicMock(status_code=403)
+    pre_resp = MagicMock()
+    pre_resp.json.return_value = {"errno": 0, "uploadid": "up_web_1"}
+    chunk_resp = MagicMock()
+    chunk_resp.json.return_value = {"md5": "098f6bcd4621d373cade4e832627b4f6"}
+    create_resp = MagicMock()
+    create_resp.json.return_value = {"errno": 0, "fs_id": 888}
+
+    mock_session.post.side_effect = [pre_resp, chunk_resp, create_resp]
+    client.session = mock_session
+
+    client.upload_stream("/Movies/test.bin", io.BytesIO(b"test"), total_size=4)
+    assert client.upload_domain == "https://c-jp.1024terabox.com"
+    superfile_call_url = mock_session.post.call_args_list[1].args[0]
+    assert superfile_call_url.startswith("https://c-jp.1024terabox.com/")

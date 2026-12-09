@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import json
 import os
 import secrets
 import shutil
@@ -264,6 +265,10 @@ class MountManager:
             settings.dir_cache_time,
             "--buffer-size",
             "32M",
+            "--timeout",
+            "30m",
+            "--contimeout",
+            "30s",
             "--no-console",
         ]
         if settings.vfs_cache_mode == "full":
@@ -272,17 +277,51 @@ class MountManager:
             cmd.append("--network-mode")
         return cmd
 
-    def get_cache_dirs(self) -> list[Path]:
-        """Return isolated OxaPlay VFS cache dir plus legacy rclone VFS dirs if present."""
-        dirs = [get_local_data_dir() / "vfs_cache"]
+    def get_cache_roots(self) -> list[Path]:
+        """Return isolated OxaPlay VFS cache root plus legacy rclone root if present."""
+        roots = [get_local_data_dir() / "vfs_cache"]
         local_app = os.environ.get("LOCALAPPDATA")
         if local_app:
             legacy = Path(local_app) / "rclone"
+            if (legacy / "vfs").exists() or (legacy / "vfsMeta").exists():
+                roots.append(legacy)
+        return roots
+
+    def get_cache_dirs(self) -> list[Path]:
+        """Return VFS data and metadata directories."""
+        dirs: list[Path] = []
+        for root in self.get_cache_roots():
             for sub in ("vfs", "vfsMeta"):
-                p = legacy / sub
+                p = root / sub
                 if p.exists():
                     dirs.append(p)
         return dirs
+
+    @staticmethod
+    def _is_dirty_meta(meta_path: Path) -> bool:
+        """Return True if an Rclone vfsMeta JSON file marks an un-uploaded (Dirty) file."""
+        if not meta_path.is_file():
+            return False
+        try:
+            data = json.loads(meta_path.read_text(encoding="utf-8"))
+            return bool(data.get("Dirty", False))
+        except Exception:
+            # Be conservative: never delete if metadata is unreadable.
+            return True
+
+    def get_pending_uploads(self) -> list[str]:
+        """Return relative paths of any files in VFS cache not yet uploaded to cloud."""
+        pending: list[str] = []
+        for root in self.get_cache_roots():
+            meta_root = root / "vfsMeta"
+            if not meta_root.exists():
+                continue
+            for dirpath, _dirs, files in os.walk(meta_root):
+                for name in files:
+                    mpath = Path(dirpath) / name
+                    if self._is_dirty_meta(mpath):
+                        pending.append(str(mpath.relative_to(meta_root)))
+        return pending
 
     def get_cache_usage_bytes(self) -> int:
         """Return total bytes currently used by VFS disk cache."""
@@ -299,28 +338,59 @@ class MountManager:
         return total
 
     def clear_cache(self) -> int:
-        """Delete cached VFS files from disk and return bytes freed."""
+        """Delete clean cached VFS files from disk while ALWAYS preserving pending/Dirty uploads."""
         freed = 0
-        for folder in self.get_cache_dirs():
-            if not folder.exists():
-                continue
-            for root, dirs, files in os.walk(folder, topdown=False):
-                for name in files:
-                    fpath = Path(root) / name
-                    try:
-                        sz = fpath.stat().st_size
-                        fpath.unlink()
-                        freed += sz
-                    except OSError:
-                        pass
-                for dname in dirs:
-                    dpath = Path(root) / dname
-                    try:
-                        dpath.rmdir()
-                    except OSError:
-                        pass
+        skipped_dirty = 0
+        for root in self.get_cache_roots():
+            vfs_root = root / "vfs"
+            meta_root = root / "vfsMeta"
+
+            if vfs_root.exists():
+                for dirpath, dirs, files in os.walk(vfs_root, topdown=False):
+                    for name in files:
+                        fpath = Path(dirpath) / name
+                        rel = fpath.relative_to(vfs_root)
+                        mpath = meta_root / rel
+                        if self._is_dirty_meta(mpath):
+                            skipped_dirty += 1
+                            continue
+                        try:
+                            sz = fpath.stat().st_size
+                            fpath.unlink()
+                            freed += sz
+                        except OSError:
+                            pass
+                        if mpath.is_file():
+                            try:
+                                mpath.unlink()
+                            except OSError:
+                                pass
+                    for dname in dirs:
+                        try:
+                            (Path(dirpath) / dname).rmdir()
+                        except OSError:
+                            pass
+
+            if meta_root.exists():
+                for dirpath, dirs, files in os.walk(meta_root, topdown=False):
+                    for name in files:
+                        mpath = Path(dirpath) / name
+                        if self._is_dirty_meta(mpath):
+                            continue
+                        try:
+                            mpath.unlink()
+                        except OSError:
+                            pass
+                    for dname in dirs:
+                        try:
+                            (Path(dirpath) / dname).rmdir()
+                        except OSError:
+                            pass
+
         if freed > 0:
-            self._log(f"Cleared {freed / (1024 * 1024):.1f} MB from VFS disk cache.")
+            self._log(f"Cleared {freed / (1024 * 1024):.1f} MB from clean VFS disk cache.")
+        if skipped_dirty > 0:
+            self._log(f"Preserved {skipped_dirty} pending upload file(s) not yet synced to cloud.")
         return freed
 
     def mount_drive(self, drive_id: str) -> None:

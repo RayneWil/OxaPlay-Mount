@@ -747,8 +747,9 @@ class OxaPlayMountApp(ctk.CTk):
         self.protocol("WM_DELETE_WINDOW", self._on_close_window)
         self._setup_tray()
         self._refresh_dependencies()
-        if self.config_manager.settings.auto_clear_cache_on_unmount:
-            self.mount_manager.clear_cache()
+        pending = self.mount_manager.get_pending_uploads()
+        if pending:
+            self.log(f"Warning: {len(pending)} pending upload(s) found in cache waiting to sync to cloud.")
         self._refresh_cache_usage()
         self.after(10000, self._schedule_cache_refresh)
         self.refresh_drives()
@@ -1018,6 +1019,15 @@ class OxaPlayMountApp(ctk.CTk):
 
     def _on_cache_cleared(self, freed: int, remaining: int) -> None:
         self._set_cache_label(remaining)
+        pending = self.mount_manager.get_pending_uploads()
+        if pending:
+            messagebox.showwarning(
+                "Pending Uploads Preserved",
+                f"Freed {_format_bytes(freed)} of clean cache.\n"
+                f"Kept {len(pending)} pending file(s) ({_format_bytes(remaining)}) that have not finished uploading to cloud yet!",
+                parent=self,
+            )
+            return
         if freed > 0:
             messagebox.showinfo("Cache Cleared", f"Freed {_format_bytes(freed)} from C: drive cache.", parent=self)
         elif remaining > 0:
