@@ -367,6 +367,7 @@ def run_default_browser_login(
                     "cookie": header,
                     "ndus": ndus,
                     "js_token": info.get("js_token", ""),
+                    "domain": client.domain,
                     "total": info.get("total", 0),
                     "used": info.get("used", 0),
                     "browser_name": selected.name,

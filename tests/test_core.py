@@ -104,6 +104,33 @@ def test_terabox_client_web_list_quota_and_auth_refresh() -> None:
     assert items[1].size == 102400
 
 
+def test_terabox_client_updates_domain_on_redirect_and_blocks_login_redirect() -> None:
+    client = TeraBoxClient(auth_mode="browser", domain="https://www.1024tera.com", cookie="ndus=abc")
+    mock_session = MagicMock()
+    mock_session.headers = {}
+    redirected_main = MagicMock(
+        status_code=200,
+        url="https://dm.1024terabox.com/main?category=all",
+        text='fn%28%22REDIRECTED_JS_TOKEN%22%29',
+    )
+    mock_session.get.return_value = redirected_main
+    client.session = mock_session
+
+    tok = client.refresh_web_tokens()
+    assert tok == "REDIRECTED_JS_TOKEN"
+    assert client.domain == "https://dm.1024terabox.com"
+    assert client.session.headers["Referer"] == "https://dm.1024terabox.com/main"
+
+    login_redirect = MagicMock(
+        status_code=200,
+        url="https://www.1024terabox.com/login",
+        text='fn%28%22SOME_TOKEN%22%29',
+    )
+    mock_session.get.return_value = login_redirect
+    with pytest.raises(TeraBoxAuthError):
+        client.refresh_web_tokens()
+
+
 def test_terabox_client_raises_auth_error_when_verification_required() -> None:
     client = TeraBoxClient(auth_mode="browser", cookie="ndus=expired")
     mock_session = MagicMock()

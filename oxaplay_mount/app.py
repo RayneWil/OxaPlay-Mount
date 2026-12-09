@@ -304,19 +304,19 @@ class TeraBoxModal(ctk.CTkToplevel):
         self.browser_login_btn = ctk.CTkButton(
             tab_browser,
             text="Sign in with Default Browser",
-            height=38,
+            height=40,
             command=self._start_browser_login,
         )
-        self.browser_login_btn.pack(fill="x", padx=8, pady=(0, 6))
+        self.browser_login_btn.pack(fill="x", padx=8, pady=(4, 8))
 
-        ctk.CTkButton(
+        ctk.CTkLabel(
             tab_browser,
-            text="Open in Existing Default Browser Tab",
-            height=32,
-            fg_color="#334155",
-            hover_color="#475569",
-            command=self._open_in_existing_browser,
-        ).pack(fill="x", padx=8, pady=(0, 4))
+            text="Already logged in inside your main browser? Use the 'Manual Cookie' tab to paste 'ndus'.",
+            text_color="#94A3B8",
+            font=ctk.CTkFont(size=11),
+            wraplength=470,
+            justify="left",
+        ).pack(anchor="w", padx=8, pady=(2, 4))
 
         self._check_mirrors_async()
 
@@ -346,20 +346,43 @@ class TeraBoxModal(ctk.CTkToplevel):
         # Tab 3: Manual Cookie
         ctk.CTkLabel(
             tab_cookie,
-            text="Paste your 'ndus' cookie value or full Cookie header from browser DevTools:",
-            text_color="#94A3B8",
-            font=ctk.CTkFont(size=12),
-        ).pack(anchor="w", padx=6, pady=(6, 6))
-        self.cookie_entry = ctk.CTkEntry(tab_cookie, placeholder_text="ndus=... or raw ndus value")
+            text=(
+                "1. Open TeraBox in your browser and press F12 (DevTools)\n"
+                "2. Go to Application -> Cookies -> select the TeraBox domain\n"
+                "3. Copy the value of 'ndus' and paste it below:"
+            ),
+            text_color="#CBD5E1",
+            font=ctk.CTkFont(size=11),
+            justify="left",
+        ).pack(anchor="w", padx=6, pady=(4, 6))
+        self.cookie_entry = ctk.CTkEntry(tab_cookie, placeholder_text="Paste ndus value or full Cookie header")
         if self.profile.terabox_cookie:
             self.cookie_entry.insert(0, self.profile.terabox_cookie)
-        self.cookie_entry.pack(fill="x", padx=6, pady=(0, 10))
+        self.cookie_entry.pack(fill="x", padx=6, pady=(0, 8))
+
+        cookie_btns = ctk.CTkFrame(tab_cookie, fg_color="transparent")
+        cookie_btns.pack(fill="x", padx=6)
+        ctk.CTkButton(
+            cookie_btns,
+            text="Open TeraBox Tab",
+            width=145,
+            fg_color="#334155",
+            hover_color="#475569",
+            command=self._open_in_existing_browser,
+        ).pack(side="left", padx=(0, 8))
         self.verify_cookie_btn = ctk.CTkButton(
-            tab_cookie,
+            cookie_btns,
             text="Verify & Save Cookie",
             command=self._verify_manual_cookie,
         )
-        self.verify_cookie_btn.pack(fill="x", padx=6)
+        self.verify_cookie_btn.pack(side="left", fill="x", expand=True)
+
+        self.auto_mount_now_var = ctk.BooleanVar(value=True)
+        ctk.CTkCheckBox(
+            container,
+            text=f"Mount drive ({self.profile.drive_letter}:) immediately after sign-in",
+            variable=self.auto_mount_now_var,
+        ).pack(anchor="w", pady=(0, 6))
 
         self.status_label = ctk.CTkLabel(
             container,
@@ -470,6 +493,8 @@ class TeraBoxModal(ctk.CTkToplevel):
         self.profile.terabox_auth_mode = "browser"
         self.profile.terabox_cookie = res.get("cookie", "")
         self.profile.terabox_js_token = res.get("js_token", "")
+        if res.get("domain"):
+            self.profile.terabox_domain = res["domain"]
         used = _format_bytes(int(res.get("used", 0)))
         total = _format_bytes(int(res.get("total", 0)))
         via = res.get("browser_name") or "Browser"
@@ -477,7 +502,11 @@ class TeraBoxModal(ctk.CTkToplevel):
         self.app.config_manager.upsert_drive(self.profile)
         self.app.log(f"TeraBox '{self.profile.name}' signed in via {via} ({used} / {total}).")
         self.app.refresh_drives()
+        should_mount = self.auto_mount_now_var.get()
+        drive_id = self.profile.id
         self.destroy()
+        if should_mount and self.app.dep_status and self.app.dep_status.ready:
+            self.app._mount_async(drive_id)
 
     def _start_official_oauth(self) -> None:
         self._apply_common_fields()
@@ -514,7 +543,11 @@ class TeraBoxModal(ctk.CTkToplevel):
         self.app.config_manager.upsert_drive(self.profile)
         self.app.log(f"TeraBox '{self.profile.name}' authorized via Official OAuth.")
         self.app.refresh_drives()
+        should_mount = self.auto_mount_now_var.get()
+        drive_id = self.profile.id
         self.destroy()
+        if should_mount and self.app.dep_status and self.app.dep_status.ready:
+            self.app._mount_async(drive_id)
 
     def _handle_oauth_error(self, err: str) -> None:
         self.oauth_btn.configure(state="normal", text="Authorize via TeraBox OAuth")
@@ -533,6 +566,7 @@ class TeraBoxModal(ctk.CTkToplevel):
             try:
                 client = TeraBoxClient(auth_mode="browser", domain=self.profile.terabox_domain, cookie=raw)
                 info = client.verify_session()
+                info["domain"] = client.domain
                 self.app.after(0, lambda: self._handle_cookie_ok(raw, info))
             except Exception as exc:
                 self.app.after(0, lambda err=str(exc): self._handle_cookie_err(err))
@@ -544,13 +578,19 @@ class TeraBoxModal(ctk.CTkToplevel):
         self.profile.terabox_auth_mode = "browser"
         self.profile.terabox_cookie = raw
         self.profile.terabox_js_token = info.get("js_token", "")
+        if info.get("domain"):
+            self.profile.terabox_domain = info["domain"]
         used = _format_bytes(int(info.get("used", 0)))
         total = _format_bytes(int(info.get("total", 0)))
         self.profile.terabox_user_label = f"Connected ({used} / {total})"
         self.app.config_manager.upsert_drive(self.profile)
         self.app.log(f"TeraBox '{self.profile.name}' verified ({used} / {total}).")
         self.app.refresh_drives()
+        should_mount = self.auto_mount_now_var.get()
+        drive_id = self.profile.id
         self.destroy()
+        if should_mount and self.app.dep_status and self.app.dep_status.ready:
+            self.app._mount_async(drive_id)
 
     def _handle_cookie_err(self, err: str) -> None:
         self.verify_cookie_btn.configure(state="normal", text="Verify & Save Cookie")

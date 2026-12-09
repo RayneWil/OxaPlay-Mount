@@ -26,10 +26,11 @@ TERABOX_OFFICIAL_OAUTH_BASE = "https://www.terabox.com/oauth"
 TERABOX_APP_ID = "250528"
 
 TERABOX_MIRRORS = [
+    "https://www.1024terabox.com",
+    "https://dm.1024terabox.com",
     "https://www.1024tera.com",
     "https://www.terabox.com",
     "https://www.teraboxapp.com",
-    "https://www.4funbox.com",
 ]
 
 
@@ -191,6 +192,14 @@ class TeraBoxClient:
         resp = self.session.get(f"{self.domain}/main", timeout=20, allow_redirects=True)
         if resp.status_code != 200:
             raise TeraBoxAuthError(f"TeraBox returned HTTP {resp.status_code} on /main")
+        final_url = str(getattr(resp, "url", "") or "")
+        if final_url:
+            parsed = urllib.parse.urlparse(final_url)
+            if parsed.scheme and parsed.netloc:
+                self.domain = f"{parsed.scheme}://{parsed.netloc}"
+                self.session.headers["Referer"] = f"{self.domain}/main"
+            if "/login" in parsed.path.lower():
+                raise TeraBoxAuthError("TeraBox login is not completed yet.")
         token = _extract_js_token(resp.text)
         if not token:
             raise TeraBoxAuthError(
