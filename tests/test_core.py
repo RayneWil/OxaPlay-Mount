@@ -169,7 +169,7 @@ def test_mount_manager_builds_expected_rclone_command(tmp_path: Path) -> None:
     cm = ConfigManager(config_path=tmp_path / "config.json")
     mm = MountManager(cm)
     profile = DriveProfile(name="OxaDrive", provider="gdrive", drive_letter="g", rclone_remote="gdrive_1")
-    settings = AppSettings(vfs_cache_mode="writes", vfs_cache_max_size="2G", vfs_cache_max_age="2m", network_mode=True)
+    settings = AppSettings(vfs_cache_mode="writes", vfs_cache_max_size="2G", vfs_cache_max_age="10s", network_mode=True)
 
     cmd = mm.build_mount_command(r"C:\bin\rclone.exe", "gdrive_1:", profile, settings)
     assert cmd[0] == r"C:\bin\rclone.exe"
@@ -180,7 +180,9 @@ def test_mount_manager_builds_expected_rclone_command(tmp_path: Path) -> None:
     assert "--vfs-cache-mode" in cmd
     assert "writes" in cmd
     assert "--vfs-cache-max-age" in cmd
-    assert "2m" in cmd
+    assert "10s" in cmd
+    assert "--transfers" in cmd
+    assert "4" in cmd
     assert "--network-mode" in cmd
     assert "--no-console" in cmd
 
@@ -194,9 +196,9 @@ def test_config_migrates_v1_heavy_cache_defaults(tmp_path: Path) -> None:
     cm = ConfigManager(config_path=cfg_path)
     assert cm.settings.vfs_cache_mode == "writes"
     assert cm.settings.vfs_cache_max_size == "2G"
-    assert cm.settings.vfs_cache_max_age == "2m"
+    assert cm.settings.vfs_cache_max_age == "10s"
     assert cm.settings.auto_clear_cache_on_unmount is True
-    assert cm.settings.settings_schema == 2
+    assert cm.settings.settings_schema == 3
 
 
 def test_mount_manager_clear_cache_frees_disk_space_and_preserves_dirty_uploads(
@@ -249,3 +251,46 @@ def test_terabox_web_upload_resolves_domain_matching_upload_host() -> None:
     assert client.upload_domain == "https://c-jp.1024terabox.com"
     superfile_call_url = mock_session.post.call_args_list[1].args[0]
     assert superfile_call_url.startswith("https://c-jp.1024terabox.com/")
+
+
+def test_terabox_parallel_chunked_upload_with_progress() -> None:
+    import hashlib
+    import threading
+
+    client = TeraBoxClient(
+        auth_mode="browser",
+        domain="https://dm.1024terabox.com",
+        cookie="ndus=abc",
+        js_token="JT",
+        upload_domain="https://c-jp.1024terabox.com",
+    )
+
+    seen_parts: list[str] = []
+    lock = threading.Lock()
+    progress_events: list[tuple[int, int]] = []
+
+    def fake_web_post(path: str, params=None, data=None, retry_auth=True):
+        if path == "/api/precreate":
+            return {"errno": 0, "uploadid": "up_parallel"}
+        if path == "/api/create":
+            return {"errno": 0, "fs_id": 999}
+        raise AssertionError(path)
+
+    def fake_chunk_upload(url: str, params: dict, filename: str, chunk: bytes, retries: int = 2) -> dict:
+        with lock:
+            seen_parts.append(str(params["partseq"]))
+        return {"md5": hashlib.md5(chunk).hexdigest()}
+
+    client._web_post = fake_web_post  # type: ignore[method-assign]
+    client._upload_single_chunk = fake_chunk_upload  # type: ignore[method-assign]
+
+    payload = b"A" * (9 * 1024 * 1024)  # 9 MiB -> 3 chunks (4 + 4 + 1)
+    client.upload_stream(
+        "/Movies/big.mkv",
+        io.BytesIO(payload),
+        total_size=len(payload),
+        max_workers=4,
+        progress_cb=lambda done, total: progress_events.append((done, total)),
+    )
+    assert sorted(seen_parts) == ["0", "1", "2"]
+    assert progress_events[-1] == (3, 3)

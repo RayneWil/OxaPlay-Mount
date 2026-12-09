@@ -258,7 +258,13 @@ class MountManager:
             "--vfs-cache-max-age",
             settings.vfs_cache_max_age,
             "--vfs-cache-poll-interval",
-            "15s",
+            "5s",
+            "--vfs-write-back",
+            "1s",
+            "--transfers",
+            "4",
+            "--checkers",
+            "8",
             "--vfs-read-chunk-size",
             settings.vfs_read_chunk_size,
             "--dir-cache-time",
@@ -487,3 +493,89 @@ class MountManager:
             self.unmount_drive(drive_id)
         if self.config.settings.auto_clear_cache_on_unmount:
             self.clear_cache()
+
+    def direct_upload_files(
+        self,
+        drive_id: str,
+        file_paths: list[str],
+        remote_dir: str = "/",
+        progress_cb: Callable[[str], None] | None = None,
+    ) -> None:
+        """Upload local files directly in parallel without copying to C:\\ VFS cache."""
+        profile = self.config.get_drive(drive_id)
+        if profile is None:
+            raise RuntimeError("Drive profile not found.")
+        if not profile.is_authenticated():
+            raise RuntimeError("Drive is not signed in yet.")
+        notify = progress_cb or (lambda _m: None)
+
+        if profile.provider == "terabox":
+            client = TeraBoxClient(
+                auth_mode=profile.terabox_auth_mode,
+                domain=profile.terabox_domain,
+                cookie=profile.terabox_cookie,
+                js_token=profile.terabox_js_token,
+                access_token=profile.terabox_oauth_access_token,
+                refresh_token=profile.terabox_oauth_refresh_token,
+                client_id=profile.terabox_client_id,
+                client_secret=profile.terabox_client_secret,
+                private_secret=profile.terabox_private_secret,
+                api_domain=profile.terabox_oauth_api_domain,
+                upload_domain=profile.terabox_oauth_upload_domain,
+            )
+            base_dir = "/" + remote_dir.strip("/")
+            for idx, fpath_str in enumerate(file_paths, start=1):
+                fpath = Path(fpath_str)
+                if not fpath.is_file():
+                    continue
+                target_path = f"/{fpath.name}" if base_dir == "/" else f"{base_dir}/{fpath.name}"
+                total_sz = fpath.stat().st_size
+                self._log(f"Direct parallel upload ({idx}/{len(file_paths)}): {fpath.name} -> {target_path}")
+                notify(f"Uploading {idx}/{len(file_paths)}: {fpath.name} (0%)")
+                with open(fpath, "rb") as fh:
+                    client.upload_stream(
+                        target_path,
+                        fh,
+                        total_size=total_sz,
+                        max_workers=4,
+                        progress_cb=lambda done, total, fn=fpath.name, i=idx, n=len(file_paths): notify(
+                            f"Uploading {i}/{n}: {fn} ({int(done * 100 / max(1, total))}%)"
+                        ),
+                    )
+                self._log(f"Uploaded '{fpath.name}' directly to TeraBox (0 bytes cached on C:).")
+            return
+
+        # Google Drive / Generic WebDAV via rclone copy --transfers 4 (zero VFS disk copy)
+        rclone = self._require_rclone()
+        remote_target, bridge = self._prepare_remote(profile)
+        dest_sub = remote_dir.strip("/")
+        dest = f"{remote_target}{dest_sub}" if dest_sub else remote_target
+        flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+        try:
+            for idx, fpath_str in enumerate(file_paths, start=1):
+                fpath = Path(fpath_str)
+                if not fpath.is_file():
+                    continue
+                notify(f"Uploading {idx}/{len(file_paths)}: {fpath.name}...")
+                self._log(f"Direct upload ({idx}/{len(file_paths)}): {fpath.name} -> {dest}")
+                proc = subprocess.run(
+                    [
+                        rclone,
+                        "--config",
+                        str(self.config.rclone_conf_path),
+                        "copy",
+                        str(fpath),
+                        dest,
+                        "--transfers",
+                        "4",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    creationflags=flags,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(f"Upload failed for {fpath.name}: {proc.stderr or proc.stdout}")
+                self._log(f"Uploaded '{fpath.name}' directly to {profile.name}.")
+        finally:
+            if bridge is not None:
+                bridge.stop()

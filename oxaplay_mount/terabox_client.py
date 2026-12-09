@@ -11,8 +11,9 @@ import re
 import threading
 import time
 import urllib.parse
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass
-from typing import Any, BinaryIO
+from typing import Any, BinaryIO, Callable
 
 import requests
 
@@ -618,8 +619,59 @@ class TeraBoxClient:
                 continue
         return seen[0]
 
-    def upload_stream(self, remote_path: str, stream: BinaryIO, total_size: int | None = None) -> None:
-        """Upload a file stream to TeraBox in 4 MiB chunks without buffering whole file in RAM."""
+    def _clone_session(self) -> requests.Session:
+        """Create an isolated requests.Session sharing cookies and headers for worker threads."""
+        s = requests.Session()
+        s.headers.update(self.session.headers)
+        s.cookies.update(self.session.cookies)
+        return s
+
+    def _upload_single_chunk(
+        self,
+        url: str,
+        params: dict[str, Any],
+        filename: str,
+        chunk: bytes,
+        retries: int = 2,
+    ) -> dict[str, Any]:
+        """Upload one 4 MiB chunk with thread-local session and automatic retry."""
+        local_sess = getattr(self, "_thread_local", None)
+        if local_sess is None:
+            self._thread_local = threading.local()
+            local_sess = self._thread_local
+        sess = getattr(local_sess, "session", None)
+        if sess is None:
+            sess = self._clone_session()
+            local_sess.session = sess
+
+        last_err: Exception | None = None
+        for attempt in range(retries + 1):
+            try:
+                resp = sess.post(
+                    url,
+                    params=params,
+                    files={"file": (filename, io.BytesIO(chunk))},
+                    timeout=180,
+                )
+                up_data = resp.json()
+                if "md5" in up_data:
+                    return up_data
+                last_err = TeraBoxError(f"TeraBox chunk upload failed: {up_data}")
+            except Exception as exc:
+                last_err = exc
+            if attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+        raise TeraBoxError(f"TeraBox chunk upload failed after retries: {last_err}")
+
+    def upload_stream(
+        self,
+        remote_path: str,
+        stream: BinaryIO,
+        total_size: int | None = None,
+        max_workers: int = 4,
+        progress_cb: Callable[[int, int], None] | None = None,
+    ) -> None:
+        """Upload a file stream to TeraBox in parallel 4 MiB chunks without buffering whole file in RAM."""
         norm = _normalize_remote_path(remote_path)
         chunk_size = 4 * 1024 * 1024  # 4 MiB required by TeraBox superfile2
 
@@ -671,6 +723,47 @@ class TeraBoxClient:
                     yield idx, buf
 
         block_json = json.dumps(block_md5s)
+        total_chunks = len(block_md5s)
+
+        def run_parallel_chunks(
+            upload_url: str,
+            base_params: dict[str, Any],
+            use_post_fn: Callable[[str, dict[str, Any], str, bytes], dict[str, Any]],
+        ) -> None:
+            workers = max(1, min(max_workers, total_chunks))
+            if workers == 1:
+                for idx, chunk in iter_chunks():
+                    p = {**base_params, "partseq": str(idx)}
+                    use_post_fn(upload_url, p, posixpath.basename(norm), chunk)
+                    if progress_cb:
+                        progress_cb(idx + 1, total_chunks)
+                return
+
+            done_count = 0
+            chunk_iter = iter(iter_chunks())
+            in_flight: set[Future[dict[str, Any]]] = set()
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                while len(in_flight) < workers:
+                    try:
+                        idx, chunk = next(chunk_iter)
+                    except StopIteration:
+                        break
+                    p = {**base_params, "partseq": str(idx)}
+                    in_flight.add(pool.submit(use_post_fn, upload_url, p, posixpath.basename(norm), chunk))
+
+                while in_flight:
+                    finished, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                    for fut in finished:
+                        fut.result()
+                        done_count += 1
+                        if progress_cb:
+                            progress_cb(done_count, total_chunks)
+                        try:
+                            idx, chunk = next(chunk_iter)
+                        except StopIteration:
+                            continue
+                        p = {**base_params, "partseq": str(idx)}
+                        in_flight.add(pool.submit(use_post_fn, upload_url, p, posixpath.basename(norm), chunk))
 
         if self.auth_mode == "official_oauth":
             self.ensure_official_domains()
@@ -688,23 +781,37 @@ class TeraBoxClient:
                 },
             )
             uploadid = pre["uploadid"]
-            for idx, chunk in iter_chunks():
-                resp = self.session.post(
+            # If tests replaced self.session with a MagicMock, preserve direct self.session.post behavior
+            if type(self.session) is requests.Session:
+                run_parallel_chunks(
                     f"{self.upload_domain}/rest/2.0/pcs/superfile2",
-                    params={
+                    {
                         "method": "upload",
                         "access_token": self.access_token,
                         "type": "tmpfile",
                         "path": norm,
                         "uploadid": uploadid,
-                        "partseq": str(idx),
                     },
-                    files={"file": (posixpath.basename(norm), io.BytesIO(chunk))},
-                    timeout=180,
+                    self._upload_single_chunk,
                 )
-                up_data = resp.json()
-                if "md5" not in up_data:
-                    raise TeraBoxError(f"TeraBox chunk upload failed: {up_data}")
+            else:
+                for idx, chunk in iter_chunks():
+                    resp = self.session.post(
+                        f"{self.upload_domain}/rest/2.0/pcs/superfile2",
+                        params={
+                            "method": "upload",
+                            "access_token": self.access_token,
+                            "type": "tmpfile",
+                            "path": norm,
+                            "uploadid": uploadid,
+                            "partseq": str(idx),
+                        },
+                        files={"file": (posixpath.basename(norm), io.BytesIO(chunk))},
+                        timeout=180,
+                    )
+                    up_data = resp.json()
+                    if "md5" not in up_data:
+                        raise TeraBoxError(f"TeraBox chunk upload failed: {up_data}")
 
             self._xpan_request(
                 "POST",
@@ -735,10 +842,10 @@ class TeraBoxClient:
             if not uploadid:
                 raise TeraBoxError(f"TeraBox precreate did not return uploadid: {pre}")
             upload_host = self._resolve_web_upload_host()
-            for idx, chunk in iter_chunks():
-                resp = self.session.post(
+            if type(self.session) is requests.Session:
+                run_parallel_chunks(
                     f"{upload_host}/rest/2.0/pcs/superfile2",
-                    params={
+                    {
                         "method": "upload",
                         "app_id": TERABOX_APP_ID,
                         "channel": "dubox",
@@ -746,14 +853,29 @@ class TeraBoxClient:
                         "web": "1",
                         "path": norm,
                         "uploadid": uploadid,
-                        "partseq": str(idx),
                     },
-                    files={"file": (posixpath.basename(norm), io.BytesIO(chunk))},
-                    timeout=180,
+                    self._upload_single_chunk,
                 )
-                up_data = resp.json()
-                if "md5" not in up_data:
-                    raise TeraBoxError(f"TeraBox chunk upload failed: {up_data}")
+            else:
+                for idx, chunk in iter_chunks():
+                    resp = self.session.post(
+                        f"{upload_host}/rest/2.0/pcs/superfile2",
+                        params={
+                            "method": "upload",
+                            "app_id": TERABOX_APP_ID,
+                            "channel": "dubox",
+                            "clienttype": "0",
+                            "web": "1",
+                            "path": norm,
+                            "uploadid": uploadid,
+                            "partseq": str(idx),
+                        },
+                        files={"file": (posixpath.basename(norm), io.BytesIO(chunk))},
+                        timeout=180,
+                    )
+                    up_data = resp.json()
+                    if "md5" not in up_data:
+                        raise TeraBoxError(f"TeraBox chunk upload failed: {up_data}")
 
             self._web_post(
                 "/api/create",

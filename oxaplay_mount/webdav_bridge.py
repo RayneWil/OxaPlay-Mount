@@ -353,7 +353,7 @@ class LocalWebDAVBridge:
             "dir_browser": {"enable": False},
         }
         app = WsgiDAVApp(config)
-        self._server = wsgi.Server(("127.0.0.1", self.port), app, numthreads=16)
+        self._server = wsgi.Server(("127.0.0.1", self.port), app, numthreads=32)
         self._thread = threading.Thread(target=self._server.start, daemon=True)
         self._thread.start()
 

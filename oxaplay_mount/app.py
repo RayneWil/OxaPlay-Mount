@@ -9,7 +9,7 @@ import time
 import tkinter as tk
 import webbrowser
 from pathlib import Path
-from tkinter import messagebox
+from tkinter import filedialog, messagebox, simpledialog
 from typing import Callable
 
 import customtkinter as ctk
@@ -859,6 +859,14 @@ class OxaPlayMountApp(ctk.CTk):
         self.drives_scroll = ctk.CTkScrollableFrame(self.drives_tab, fg_color="transparent")
         self.drives_scroll.pack(fill="both", expand=True, padx=6, pady=6)
 
+        self.upload_status_label = ctk.CTkLabel(
+            self.drives_tab,
+            text="",
+            text_color="#60A5FA",
+            font=ctk.CTkFont(size=12),
+        )
+        self.upload_status_label.pack(anchor="w", padx=12, pady=(0, 6))
+
         self._build_settings_tab()
         self._build_logs_tab()
 
@@ -893,7 +901,7 @@ class OxaPlayMountApp(ctk.CTk):
         row_age.pack(fill="x", pady=5)
         ctk.CTkLabel(row_age, text="Cache Auto-Expire Age", width=180, anchor="w").pack(side="left")
         self.cache_age_var = ctk.StringVar(value=s.vfs_cache_max_age)
-        ctk.CTkOptionMenu(row_age, values=["1m", "2m", "5m", "15m", "1h"], variable=self.cache_age_var).pack(
+        ctk.CTkOptionMenu(row_age, values=["10s", "30s", "1m", "2m", "15m", "1h"], variable=self.cache_age_var).pack(
             side="left"
         )
 
@@ -1050,7 +1058,7 @@ class OxaPlayMountApp(ctk.CTk):
         s.auto_mount_on_start = self.auto_mount_var.get()
         s.start_minimized = self.start_min_var.get()
         s.launch_on_windows_startup = self.win_startup_var.get()
-        s.settings_schema = 2
+        s.settings_schema = 3
         self.config_manager.save()
         try:
             set_windows_startup(s.launch_on_windows_startup)
@@ -1241,6 +1249,16 @@ class OxaPlayMountApp(ctk.CTk):
                 command=lambda pid=profile.id: self._mount_async(pid),
             ).pack(side="left", padx=4)
 
+        if authed:
+            ctk.CTkButton(
+                right,
+                text="Upload",
+                width=78,
+                fg_color="#7C3AED",
+                hover_color="#6D28D9",
+                command=lambda p=profile: self._direct_upload_clicked(p),
+            ).pack(side="left", padx=4)
+
         if profile.provider in ("gdrive", "terabox"):
             ctk.CTkButton(
                 right,
@@ -1258,6 +1276,59 @@ class OxaPlayMountApp(ctk.CTk):
             hover_color="#7F1D1D",
             command=lambda pid=profile.id: self._remove_drive(pid),
         ).pack(side="left", padx=(4, 0))
+
+    def _direct_upload_clicked(self, profile: DriveProfile) -> None:
+        files = filedialog.askopenfilenames(
+            title=f"Select files to upload directly to {profile.name} (no C: copy)",
+            parent=self,
+        )
+        if not files:
+            return
+        remote_dir = simpledialog.askstring(
+            "Target Cloud Folder",
+            f"Enter folder path on {profile.name} (leave '/' for root):",
+            initialvalue="/",
+            parent=self,
+        )
+        if remote_dir is None:
+            return
+        self.upload_status_label.configure(text=f"Starting direct parallel upload to {profile.name}...", text_color="#60A5FA")
+
+        def worker() -> None:
+            try:
+                self.mount_manager.direct_upload_files(
+                    profile.id,
+                    list(files),
+                    remote_dir=remote_dir,
+                    progress_cb=lambda msg: self.after(
+                        0, lambda m=msg: self.upload_status_label.configure(text=m, text_color="#60A5FA")
+                    ),
+                )
+                self.after(
+                    0,
+                    lambda: (
+                        self.upload_status_label.configure(
+                            text=f"Uploaded {len(files)} file(s) directly to {profile.name} (0 bytes cached on C:).",
+                            text_color="#34D399",
+                        ),
+                        messagebox.showinfo(
+                            "Upload Complete",
+                            f"Uploaded {len(files)} file(s) directly to {profile.name} without saving to C: drive.",
+                            parent=self,
+                        ),
+                    ),
+                )
+            except Exception as exc:
+                self.log(f"Direct upload error: {exc}")
+                self.after(
+                    0,
+                    lambda err=str(exc): (
+                        self.upload_status_label.configure(text=f"Upload failed: {err}", text_color="#F87171"),
+                        messagebox.showerror("Upload Failed", err, parent=self),
+                    ),
+                )
+
+        threading.Thread(target=worker, daemon=True).start()
 
     def _open_auth_modal(self, profile: DriveProfile) -> None:
         if profile.provider == "gdrive":

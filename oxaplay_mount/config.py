@@ -192,7 +192,7 @@ class AppSettings:
 
     vfs_cache_mode: str = "writes"  # "writes" (0 read SSD cache) | "full" | "minimal" | "off"
     vfs_cache_max_size: str = "2G"
-    vfs_cache_max_age: str = "2m"
+    vfs_cache_max_age: str = "10s"
     vfs_read_chunk_size: str = "32M"
     dir_cache_time: str = "30s"
     network_mode: bool = False
@@ -200,7 +200,7 @@ class AppSettings:
     auto_clear_cache_on_unmount: bool = True
     start_minimized: bool = False
     launch_on_windows_startup: bool = False
-    settings_schema: int = 2
+    settings_schema: int = 3
 
 
 class ConfigManager:
@@ -226,15 +226,16 @@ class ConfigManager:
         settings_data = raw.get("settings", {})
         valid_s = {f.name for f in AppSettings.__dataclass_fields__.values()}
         self.settings = AppSettings(**{k: v for k, v in settings_data.items() if k in valid_s})
-        if settings_data and int(settings_data.get("settings_schema", 1)) < 2:
-            # Migrate v1.0.0-v1.0.3 heavy defaults so streaming movies never fills C:\ SSD.
+        if settings_data and int(settings_data.get("settings_schema", 1)) < 3:
+            # Migrate older defaults so streaming & uploads keep C:\ SSD clean.
             if self.settings.vfs_cache_mode == "full":
                 self.settings.vfs_cache_mode = "writes"
             if self.settings.vfs_cache_max_size == "10G":
                 self.settings.vfs_cache_max_size = "2G"
-            self.settings.vfs_cache_max_age = "2m"
+            if self.settings.vfs_cache_max_age in ("1h", "2m"):
+                self.settings.vfs_cache_max_age = "10s"
             self.settings.auto_clear_cache_on_unmount = True
-            self.settings.settings_schema = 2
+            self.settings.settings_schema = 3
         self.drives = [
             DriveProfile.from_storage_dict(item)
             for item in raw.get("drives", [])
