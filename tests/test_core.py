@@ -198,7 +198,7 @@ def test_config_migrates_v1_heavy_cache_defaults(tmp_path: Path) -> None:
     assert cm.settings.vfs_cache_max_size == "2G"
     assert cm.settings.vfs_cache_max_age == "10s"
     assert cm.settings.auto_clear_cache_on_unmount is True
-    assert cm.settings.settings_schema == 4
+    assert cm.settings.settings_schema == 5
 
 
 def test_mount_manager_clear_cache_frees_disk_space_and_preserves_dirty_uploads(
@@ -231,6 +231,31 @@ def test_mount_manager_clear_cache_frees_disk_space_and_preserves_dirty_uploads(
     assert not clean_movie.exists()
     assert pending_movie.exists()
     assert (meta_dir / "uploading.mkv").exists()
+
+    force_freed = mm.clear_cache(include_dirty=True)
+    assert force_freed == 2048
+    assert not pending_movie.exists()
+    assert not (meta_dir / "uploading.mkv").exists()
+
+
+def test_mount_manager_obscure_passes_double_dash_for_hyphen_passwords(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    cm = ConfigManager(config_path=tmp_path / "config.json")
+    mm = MountManager(cm)
+    seen_cmd: list[str] = []
+
+    class _FakeProc:
+        returncode = 0
+        stdout = "OBSCURED\n"
+        stderr = ""
+
+    def fake_run(cmd, **_kwargs):
+        seen_cmd.extend(cmd)
+        return _FakeProc()
+
+    monkeypatch.setattr("oxaplay_mount.mount_manager.subprocess.run", fake_run)
+    out = mm._obscure_password(r"C:\bin\rclone.exe", "-3abc")
+    assert out == "OBSCURED"
+    assert seen_cmd == [r"C:\bin\rclone.exe", "obscure", "--", "-3abc"]
 
 
 def test_terabox_web_upload_resolves_domain_matching_upload_host() -> None:

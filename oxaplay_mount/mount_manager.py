@@ -121,7 +121,7 @@ class MountManager:
     def _obscure_password(self, rclone: str, password: str) -> str:
         flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
         proc = subprocess.run(
-            [rclone, "obscure", password],
+            [rclone, "obscure", "--", password],
             capture_output=True,
             text=True,
             timeout=10,
@@ -190,7 +190,7 @@ class MountManager:
                 upload_domain=profile.terabox_oauth_upload_domain,
             )
             username = "oxaplay"
-            password = secrets.token_urlsafe(18)
+            password = secrets.token_hex(18)
             bridge = LocalWebDAVBridge(client, username=username, password=password)
             url = bridge.start()
 
@@ -343,8 +343,8 @@ class MountManager:
                         pass
         return total
 
-    def clear_cache(self) -> int:
-        """Delete clean cached VFS files from disk while ALWAYS preserving pending/Dirty uploads."""
+    def clear_cache(self, include_dirty: bool = False) -> int:
+        """Delete cached VFS files from disk; preserves pending/Dirty uploads unless include_dirty=True."""
         freed = 0
         skipped_dirty = 0
         for root in self.get_cache_roots():
@@ -357,7 +357,7 @@ class MountManager:
                         fpath = Path(dirpath) / name
                         rel = fpath.relative_to(vfs_root)
                         mpath = meta_root / rel
-                        if self._is_dirty_meta(mpath):
+                        if not include_dirty and self._is_dirty_meta(mpath):
                             skipped_dirty += 1
                             continue
                         try:
@@ -381,7 +381,7 @@ class MountManager:
                 for dirpath, dirs, files in os.walk(meta_root, topdown=False):
                     for name in files:
                         mpath = Path(dirpath) / name
-                        if self._is_dirty_meta(mpath):
+                        if not include_dirty and self._is_dirty_meta(mpath):
                             continue
                         try:
                             mpath.unlink()
@@ -394,7 +394,7 @@ class MountManager:
                             pass
 
         if freed > 0:
-            self._log(f"Cleared {freed / (1024 * 1024):.1f} MB from clean VFS disk cache.")
+            self._log(f"Cleared {freed / (1024 * 1024):.1f} MB from VFS disk cache.")
         if skipped_dirty > 0:
             self._log(f"Preserved {skipped_dirty} pending upload file(s) not yet synced to cloud.")
         return freed

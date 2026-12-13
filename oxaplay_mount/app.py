@@ -1029,12 +1029,30 @@ class OxaPlayMountApp(ctk.CTk):
         self._set_cache_label(remaining)
         pending = self.mount_manager.get_pending_uploads()
         if pending:
-            messagebox.showwarning(
-                "Pending Uploads Preserved",
-                f"Freed {_format_bytes(freed)} of clean cache.\n"
-                f"Kept {len(pending)} pending file(s) ({_format_bytes(remaining)}) that have not finished uploading to cloud yet!",
+            force = messagebox.askyesno(
+                "Pending Uploads Found",
+                f"Freed {_format_bytes(freed)} of clean cache.\n\n"
+                f"{len(pending)} pending file(s) ({_format_bytes(remaining)}) have not finished uploading to cloud yet.\n"
+                "Do you want to FORCE DELETE those pending cache files too?",
                 parent=self,
             )
+            if force:
+                def force_worker() -> None:
+                    extra = self.mount_manager.clear_cache(include_dirty=True)
+                    rem = self.mount_manager.get_cache_usage_bytes()
+                    self.after(
+                        0,
+                        lambda: (
+                            self._set_cache_label(rem),
+                            messagebox.showinfo(
+                                "Force Cache Cleared",
+                                f"Freed {_format_bytes(freed + extra)} total from C: drive.",
+                                parent=self,
+                            ),
+                        ),
+                    )
+
+                threading.Thread(target=force_worker, daemon=True).start()
             return
         if freed > 0:
             messagebox.showinfo("Cache Cleared", f"Freed {_format_bytes(freed)} from C: drive cache.", parent=self)
@@ -1058,7 +1076,7 @@ class OxaPlayMountApp(ctk.CTk):
         s.auto_mount_on_start = self.auto_mount_var.get()
         s.start_minimized = self.start_min_var.get()
         s.launch_on_windows_startup = self.win_startup_var.get()
-        s.settings_schema = 4
+        s.settings_schema = 5
         self.config_manager.save()
         try:
             set_windows_startup(s.launch_on_windows_startup)
@@ -1246,7 +1264,7 @@ class OxaPlayMountApp(ctk.CTk):
                 fg_color="#059669",
                 hover_color="#047857",
                 state="normal" if authed else "disabled",
-                command=lambda pid=profile.id: self._mount_async(pid),
+                command=lambda pid=profile.id: self._mount_async(pid, interactive=True),
             ).pack(side="left", padx=4)
 
         if authed:
@@ -1336,7 +1354,22 @@ class OxaPlayMountApp(ctk.CTk):
         elif profile.provider == "terabox":
             TeraBoxModal(self, profile=profile)
 
-    def _mount_async(self, drive_id: str) -> None:
+    def _mount_async(self, drive_id: str, interactive: bool = False) -> None:
+        if interactive:
+            pending = self.mount_manager.get_pending_uploads()
+            if pending:
+                used = _format_bytes(self.mount_manager.get_cache_usage_bytes())
+                clear_first = messagebox.askyesno(
+                    "Stuck Pending Cache Found",
+                    f"Found {len(pending)} pending file(s) ({used}) in cache from a previous session.\n"
+                    "This can delay mounting the drive letter.\n\n"
+                    "Clear this stuck cache now so the drive mounts immediately?",
+                    parent=self,
+                )
+                if clear_first:
+                    self.mount_manager.clear_cache(include_dirty=True)
+                    self._refresh_cache_usage()
+
         def worker() -> None:
             try:
                 self.mount_manager.mount_drive(drive_id)
